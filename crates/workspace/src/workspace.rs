@@ -5065,8 +5065,8 @@ impl Workspace {
     ) {
         // A left-dock zoom renders in the center area, next to the right dock,
         // so revealing the right dock doesn't need to dismiss it.
-        let keep_left_zoom = self.zoom_renders_in_center()
-            && dock_to_reveal == Some(DockPosition::Right);
+        let keep_left_zoom =
+            self.zoom_renders_in_center() && dock_to_reveal == Some(DockPosition::Right);
 
         // If a center pane is zoomed, unzoom it.
         for pane in &self.panes {
@@ -9434,14 +9434,18 @@ impl Workspace {
     fn resize_right_dock(&mut self, new_size: Pixels, window: &mut Window, cx: &mut App) {
         let workspace_width = self.bounds.size.width;
         let mut size = new_size.min(workspace_width - RESIZE_HANDLE_SIZE);
-        self.left_dock.read_with(cx, |left_dock, cx| {
-            let left_dock_size = left_dock
-                .stored_active_panel_size(window, cx)
-                .unwrap_or(Pixels::ZERO);
-            if left_dock_size + size > workspace_width {
-                size = workspace_width - left_dock_size
-            }
-        });
+        // A left-dock zoom renders in the center area rather than in the left
+        // dock, so the left dock takes no space to leave room for.
+        if !self.zoom_renders_in_center() {
+            self.left_dock.read_with(cx, |left_dock, cx| {
+                let left_dock_size = left_dock
+                    .stored_active_panel_size(window, cx)
+                    .unwrap_or(Pixels::ZERO);
+                if left_dock_size + size > workspace_width {
+                    size = workspace_width - left_dock_size
+                }
+            });
+        }
         let flex_grow = self.dock_flex_for_size(DockPosition::Right, size, window, cx);
         self.right_dock.update(cx, |right_dock, cx| {
             right_dock.resize_panel_sizes(Some(size), flex_grow, window, cx);
@@ -10294,46 +10298,52 @@ impl Render for Workspace {
                                 .absolute()
                                 .size_full()
                             })
-                            .when(self.zoomed.is_none(), |this| {
-                                this.on_drag_move(cx.listener(
-                                    move |workspace, e: &DragMoveEvent<DraggedDock>, window, cx| {
-                                        if workspace.previous_dock_drag_coordinates
-                                            != Some(e.event.position)
-                                        {
-                                            workspace.previous_dock_drag_coordinates =
-                                                Some(e.event.position);
+                            .when(
+                                self.zoomed.is_none() || self.zoom_renders_in_center(),
+                                |this| {
+                                    this.on_drag_move(cx.listener(
+                                        move |workspace,
+                                              e: &DragMoveEvent<DraggedDock>,
+                                              window,
+                                              cx| {
+                                            if workspace.previous_dock_drag_coordinates
+                                                != Some(e.event.position)
+                                            {
+                                                workspace.previous_dock_drag_coordinates =
+                                                    Some(e.event.position);
 
-                                            match e.drag(cx).0 {
-                                                DockPosition::Left => {
-                                                    workspace.resize_left_dock(
-                                                        e.event.position.x
-                                                            - workspace.bounds.left(),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                                DockPosition::Right => {
-                                                    workspace.resize_right_dock(
-                                                        workspace.bounds.right()
-                                                            - e.event.position.x,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                                DockPosition::Bottom => {
-                                                    workspace.resize_bottom_dock(
-                                                        workspace.bounds.bottom()
-                                                            - e.event.position.y,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            };
-                                            workspace.serialize_workspace(window, cx);
-                                        }
-                                    },
-                                ))
-                            })
+                                                match e.drag(cx).0 {
+                                                    DockPosition::Left => {
+                                                        workspace.resize_left_dock(
+                                                            e.event.position.x
+                                                                - workspace.bounds.left(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                    DockPosition::Right => {
+                                                        workspace.resize_right_dock(
+                                                            workspace.bounds.right()
+                                                                - e.event.position.x,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                    DockPosition::Bottom => {
+                                                        workspace.resize_bottom_dock(
+                                                            workspace.bounds.bottom()
+                                                                - e.event.position.y,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }
+                                                };
+                                                workspace.serialize_workspace(window, cx);
+                                            }
+                                        },
+                                    ))
+                                },
+                            )
                             .child({
                                 match bottom_dock_layout {
                                     BottomDockLayout::Full => div()

@@ -434,8 +434,11 @@ impl Dock {
                 });
             let zoom_subscription = cx.subscribe(&workspace, |dock, workspace, e: &Event, cx| {
                 if matches!(e, Event::ZoomChanged) {
-                    let is_zoomed = workspace.read(cx).zoomed.is_some();
-                    dock.zoom_layer_open = is_zoomed;
+                    // A left-dock zoom rendered in the center area doesn't cover
+                    // the other docks, so they stay resizable.
+                    let workspace = workspace.read(cx);
+                    dock.zoom_layer_open =
+                        workspace.zoomed.is_some() && !workspace.zoom_renders_in_center();
                 }
             });
             Self {
