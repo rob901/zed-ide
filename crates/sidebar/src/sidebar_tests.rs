@@ -1882,6 +1882,7 @@ async fn test_restore_serialized_archive_view_does_not_panic(cx: &mut TestAppCon
         width: Some(400.0),
         width_set_by_user: true,
         active_view: SerializedSidebarView::History,
+        row_orders: Vec::new(),
     })
     .expect("serialization should succeed");
 
@@ -7040,7 +7041,9 @@ async fn test_rename_thread_from_sidebar_updates_title_override(cx: &mut TestApp
                     thread.metadata.thread_id,
                     thread.metadata.display_title(),
                 )),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) | ListEntry::File(_) => {
+                    None
+                }
             })
             .expect("sidebar should have a thread entry")
     });
@@ -7126,7 +7129,9 @@ async fn test_rename_thread_from_sidebar_updates_title_override(cx: &mut TestApp
             .iter()
             .find_map(|entry| match entry {
                 ListEntry::Thread(thread) => Some(thread),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) | ListEntry::File(_) => {
+                    None
+                }
             })
             .expect("renamed thread should match the search");
         let title = thread.metadata.display_title();
@@ -7165,7 +7170,9 @@ async fn test_rename_selected_thread_action_renames_selected_thread(cx: &mut Tes
             .enumerate()
             .find_map(|(ix, entry)| match entry {
                 ListEntry::Thread(thread) => Some((ix, thread.metadata.thread_id)),
-                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) => None,
+                ListEntry::ProjectHeader { .. } | ListEntry::Terminal(_) | ListEntry::File(_) => {
+                    None
+                }
             })
             .expect("sidebar should have a thread entry")
     });
@@ -9268,6 +9275,7 @@ async fn test_clicking_worktree_thread_does_not_briefly_render_as_separate_proje
                         terminal.metadata.title
                     );
                 }
+                ListEntry::File(_) => {}
             }
         }
 
@@ -17790,9 +17798,12 @@ fn assert_sidebar_action_hover(
     );
     cx.simulate_mouse_move(button_bounds.center(), None, Modifiers::default());
     let background = sidebar_painted_background_at(button_bounds.center(), cx);
+    // Sample the row near its leading edge: its center can fall under the
+    // title fade gradient now that rows leave room for a drag grip.
+    let row_background_point = point(row_bounds.left() + px(4.), row_bounds.center().y);
     assert_ne!(
         background,
-        sidebar_painted_background_at(row_bounds.center(), cx),
+        sidebar_painted_background_at(row_background_point, cx),
         "{selector}: hovered action must contrast with the row"
     );
 }
@@ -18096,4 +18107,35 @@ fn updated_entries(sidebar: &Entity<Sidebar>, cx: &mut gpui::VisualTestContext) 
     sidebar.update(cx, |sidebar, cx| sidebar.update_entries(cx));
     cx.run_until_parked();
     visible_entries_as_strings(sidebar, cx)
+}
+
+#[test]
+fn test_apply_manual_row_order() {
+    let file = |name: &str| SidebarRowKey::File(PathBuf::from(name));
+    let mut rows = vec![
+        file("/new.rs"),
+        file("/a.rs"),
+        SidebarRowKey::Terminal("terminal".into()),
+        file("/b.rs"),
+    ];
+    let manual_order = vec![
+        file("/b.rs"),
+        SidebarRowKey::Terminal("terminal".into()),
+        file("/closed.rs"),
+        file("/a.rs"),
+    ];
+
+    apply_manual_row_order(&mut rows, &manual_order, |row| Some(row.clone()));
+
+    // Rows missing from the manual order stay on top; the rest follow it, and
+    // keys for rows that no longer exist are ignored.
+    assert_eq!(
+        rows,
+        vec![
+            file("/new.rs"),
+            file("/b.rs"),
+            SidebarRowKey::Terminal("terminal".into()),
+            file("/a.rs"),
+        ]
+    );
 }

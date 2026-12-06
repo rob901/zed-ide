@@ -24,10 +24,10 @@ use agent_ui::{
 use agent_ui::{MessageEditorEvent, StateChange, thread_worktree_archive};
 use chrono::{DateTime, Utc};
 use editor::Editor;
-use file_icons::FileIcons;
 use feature_flags::{
     AgentThreadWorktreeLabel, AgentThreadWorktreeLabelFlag, FeatureFlag, FeatureFlagAppExt as _,
 };
+use file_icons::FileIcons;
 use gpui::{
     Action as _, AnyElement, App, ClickEvent, Context, Decorations, DismissEvent, Entity, EntityId,
     FocusHandle, Focusable, KeyContext, ListState, Modifiers, Pixels, Render, SharedString, Task,
@@ -68,9 +68,10 @@ use util::paths::PathExt as _;
 use workspace::Panel as _;
 use workspace::{
     CloseWindow, FocusWorkspaceSidebar, MoveProjectDown, MoveProjectUp, MultiWorkspace,
-    MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, PreviousProject, PreviousThread,
-    ProjectGroupKey, RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar, SidebarSide, Toast,
-    ToggleWorkspaceSidebar, Workspace, notifications::NotificationId, Pane, sidebar_side_context_menu,
+    MultiWorkspaceEvent, NextProject, NextThread, Open, OpenMode, Pane, PreviousProject,
+    PreviousThread, ProjectGroupKey, RemovalIntent, SaveIntent, Sidebar as WorkspaceSidebar,
+    SidebarSide, Toast, ToggleWorkspaceSidebar, Workspace, notifications::NotificationId,
+    sidebar_side_context_menu,
 };
 
 use git_ui_core::worktree_labels::workspace_menu_worktree_labels;
@@ -133,6 +134,9 @@ struct SerializedSidebar {
     width_set_by_user: bool,
     #[serde(default)]
     active_view: SerializedSidebarView,
+    /// Row orders the user arranged by drag and drop, per project group.
+    #[serde(default)]
+    row_orders: Vec<SerializedRowOrder>,
 }
 
 #[derive(Debug, Default)]
@@ -376,6 +380,78 @@ struct FileEntry {
     workspace: Entity<Workspace>,
     pane: WeakEntity<Pane>,
     highlight_positions: Vec<usize>,
+    row_key: SidebarRowKey,
+}
+
+/// Identifies a thread, terminal or file row across rebuilds so that the
+/// order the user arranged by drag and drop can be reapplied. Thread,
+/// terminal and on-disk file keys are also stable across restarts.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+enum SidebarRowKey {
+    Thread(ThreadId),
+    Terminal(String),
+    File(PathBuf),
+    /// A center-pane item with no file on disk (or a second copy of an
+    /// already-listed file). Only meaningful for the current session, so it
+    /// is never persisted.
+    #[serde(skip)]
+    Item(EntityId),
+}
+
+impl SidebarRowKey {
+    fn is_persistent(&self) -> bool {
+        !matches!(self, SidebarRowKey::Item(_))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SerializedRowOrder {
+    project_paths: Vec<PathBuf>,
+    rows: Vec<SidebarRowKey>,
+}
+
+/// The payload carried while a sidebar row is being dragged to a new position.
+#[derive(Clone)]
+struct DraggedSidebarRow {
+    key: SidebarRowKey,
+    project_paths: Vec<PathBuf>,
+    ix: usize,
+    title: SharedString,
+}
+
+impl Render for DraggedSidebarRow {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.elevated_surface_background)
+            .shadow_md()
+            .child(Label::new(self.title.clone()).size(LabelSize::Small))
+    }
+}
+
+/// Reorders `rows` to follow `manual_order`. Rows the user has not placed yet
+/// (newly opened files, new threads) stay at the top in their natural order,
+/// matching where new rows appear without a manual order.
+fn apply_manual_row_order<T>(
+    rows: &mut [T],
+    manual_order: &[SidebarRowKey],
+    row_key: impl Fn(&T) -> Option<SidebarRowKey>,
+) {
+    let positions: HashMap<&SidebarRowKey, usize> = manual_order
+        .iter()
+        .enumerate()
+        .map(|(position, key)| (key, position))
+        .collect();
+    rows.sort_by_cached_key(|row| {
+        row_key(row)
+            .and_then(|key| positions.get(&key).copied())
+            .map_or((0, 0), |position| (1, position))
+    });
 }
 
 impl ThreadEntry {
@@ -470,9 +546,7 @@ impl ListEntry {
     fn session_id(&self) -> Option<&acp::SessionId> {
         match self {
             ListEntry::Thread(thread_entry) => thread_entry.metadata.session_id.as_ref(),
-            ListEntry::Terminal(_) | ListEntry::File(_) | ListEntry::ProjectHeader { .. } => {
-                None
-            }
+            ListEntry::Terminal(_) | ListEntry::File(_) | ListEntry::ProjectHeader { .. } => None,
         }
     }
 
@@ -495,6 +569,28 @@ impl ListEntry {
                 .workspaces_for_project_group(key, cx)
                 .cloned()
                 .collect(),
+        }
+    }
+}
+
+impl ListEntry {
+    fn row_key(&self) -> Option<SidebarRowKey> {
+        match self {
+            ListEntry::Thread(thread) => Some(SidebarRowKey::Thread(thread.metadata.thread_id)),
+            ListEntry::Terminal(terminal) => Some(SidebarRowKey::Terminal(
+                terminal.metadata.terminal_id.to_string(),
+            )),
+            ListEntry::File(file) => Some(file.row_key.clone()),
+            ListEntry::ProjectHeader { .. } => None,
+        }
+    }
+
+    fn row_title(&self) -> SharedString {
+        match self {
+            ListEntry::Thread(thread) => thread.metadata.display_title(),
+            ListEntry::Terminal(terminal) => terminal.metadata.display_title(),
+            ListEntry::File(file) => file.title.clone(),
+            ListEntry::ProjectHeader { label, .. } => label.clone(),
         }
     }
 }
@@ -945,6 +1041,9 @@ pub struct Sidebar {
     /// Display names of other release channels that have threads available to
     /// import.
     cross_channel_import_channels: Vec<SharedString>,
+    /// Row orders the user arranged by drag and drop, keyed by the project
+    /// group's paths.
+    manual_row_orders: HashMap<Vec<PathBuf>, Vec<SidebarRowKey>>,
 }
 
 impl Sidebar {
@@ -1091,6 +1190,7 @@ impl Sidebar {
             update_task: None,
             import_banners_use_verbose_labels: None,
             cross_channel_import_channels: Vec::new(),
+            manual_row_orders: HashMap::new(),
         }
     }
 
@@ -1468,7 +1568,11 @@ impl Sidebar {
     /// pane (and other docks) completely. The threads sidebar lives outside
     /// the workspace, so it stays visible for navigation. Selecting a file
     /// (or focusing the center pane) closes the agent panel again.
-    fn zoom_agent_panel_if_visible(workspace: &Entity<Workspace>, window: &mut Window, cx: &mut App) {
+    fn zoom_agent_panel_if_visible(
+        workspace: &Entity<Workspace>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         if !AgentPanel::is_visible(workspace, cx) {
             return;
         }
@@ -1778,6 +1882,10 @@ impl Sidebar {
             }
 
             let label = group_key.display_name(&path_detail_map);
+            let manual_row_order = self
+                .manual_row_orders
+                .get(group_key.path_list().paths())
+                .map(Vec::as_slice);
 
             let is_collapsed = self.is_group_collapsed(group_key, cx);
             let should_load_threads = !is_collapsed || !query.is_empty();
@@ -1787,15 +1895,27 @@ impl Sidebar {
             let mut files: Vec<FileEntry> = Vec::new();
             if should_load_threads {
                 let mut seen_item_ids: HashSet<EntityId> = HashSet::new();
+                let mut seen_row_keys: HashSet<SidebarRowKey> = HashSet::new();
                 for ws in group_workspaces {
                     for pane in ws.read(cx).panes() {
                         for item in pane.read(cx).items() {
                             if !seen_item_ids.insert(item.item_id()) {
                                 continue;
                             }
-                            let icon_path = item.project_path(cx).and_then(|project_path| {
+                            let project_path = item.project_path(cx);
+                            let icon_path = project_path.as_ref().and_then(|project_path| {
                                 FileIcons::get_icon(project_path.path.as_std_path(), cx)
                             });
+                            let row_key = project_path
+                                .and_then(|project_path| {
+                                    ws.read(cx)
+                                        .project()
+                                        .read(cx)
+                                        .absolute_path(&project_path, cx)
+                                })
+                                .map(SidebarRowKey::File)
+                                .filter(|row_key| seen_row_keys.insert(row_key.clone()))
+                                .unwrap_or(SidebarRowKey::Item(item.item_id()));
                             files.push(FileEntry {
                                 item_id: item.item_id(),
                                 title: item.tab_content_text(0, cx),
@@ -1804,6 +1924,7 @@ impl Sidebar {
                                 workspace: ws.clone(),
                                 pane: pane.downgrade(),
                                 highlight_positions: Vec::new(),
+                                row_key,
                             });
                         }
                     }
@@ -2174,12 +2295,12 @@ impl Sidebar {
                     has_threads,
                 });
 
-                entries.extend(matched_files.into_iter().map(ListEntry::File));
-
-                Self::push_entries_by_display_time(
+                Self::push_group_rows(
                     &mut entries,
+                    matched_files,
                     matched_terminals,
                     matched_threads,
+                    manual_row_order,
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -2226,12 +2347,12 @@ impl Sidebar {
                     continue;
                 }
 
-                entries.extend(files.into_iter().map(ListEntry::File));
-
-                Self::push_entries_by_display_time(
+                Self::push_group_rows(
                     &mut entries,
+                    files,
                     terminals,
                     threads,
+                    manual_row_order,
                     &mut current_session_ids,
                     &mut current_thread_ids,
                 );
@@ -2495,6 +2616,19 @@ impl Sidebar {
             }
         };
 
+        // Rows can be dragged within their project group, except while the
+        // filter hides some of them, since the saved order covers every row.
+        let draggable_row = entry
+            .row_key()
+            .filter(|_| self.filter_editor.read(cx).text(cx).is_empty())
+            .zip(self.group_paths_for_index(ix))
+            .map(|(key, project_paths)| DraggedSidebarRow {
+                key,
+                project_paths,
+                ix,
+                title: entry.row_title(),
+            });
+
         let rendered = match entry {
             ListEntry::ProjectHeader {
                 key,
@@ -2534,6 +2668,11 @@ impl Sidebar {
             ListEntry::File(file) => self.render_file(ix, file, is_active, is_selected, cx),
         };
 
+        let rendered = match draggable_row {
+            Some(dragged_row) => Self::make_row_draggable(rendered, dragged_row, cx),
+            None => rendered,
+        };
+
         if is_group_header_after_first {
             v_flex()
                 .w_full()
@@ -2544,6 +2683,141 @@ impl Sidebar {
         } else {
             rendered
         }
+    }
+
+    fn make_row_draggable(
+        rendered: AnyElement,
+        dragged_row: DraggedSidebarRow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let ix = dragged_row.ix;
+        let project_paths = dragged_row.project_paths.clone();
+        let drop_project_paths = dragged_row.project_paths.clone();
+        // Only the grip starts a drag, so clicks and accidental mouse movement
+        // on the row itself never reorder it. The whole row is a drop target.
+        let grip = div()
+            .id(("sidebar-row-grip", ix))
+            .flex_none()
+            .h_full()
+            .px_0p5()
+            .flex()
+            .items_center()
+            .cursor_grab()
+            .tooltip(Tooltip::text("Drag to Reorder"))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_drag(dragged_row, |dragged_row, _, _, cx| {
+                cx.stop_propagation();
+                cx.new(|_| dragged_row.clone())
+            })
+            .child(
+                Icon::new(IconName::GripVertical)
+                    .size(IconSize::Small)
+                    .color(Color::Muted),
+            );
+        h_flex()
+            .id(("sidebar-draggable-row", ix))
+            .w_full()
+            .child(div().flex_1().min_w_0().child(rendered))
+            .child(grip)
+            .can_drop(move |dragged, _, _| {
+                dragged
+                    .downcast_ref::<DraggedSidebarRow>()
+                    .is_some_and(|dragged| dragged.project_paths == project_paths)
+            })
+            .drag_over::<DraggedSidebarRow>(move |style, dragged, _, cx| {
+                if dragged.project_paths != drop_project_paths || dragged.ix == ix {
+                    return style;
+                }
+                let style = style
+                    .bg(cx.theme().colors().drop_target_background)
+                    .border_color(cx.theme().colors().drop_target_border);
+                if ix < dragged.ix {
+                    style.border_t_2()
+                } else {
+                    style.border_b_2()
+                }
+            })
+            .on_drop(
+                cx.listener(move |this, dragged: &DraggedSidebarRow, _, cx| {
+                    this.move_row(dragged, ix, cx);
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// The paths of the project group that the entry at `ix` belongs to.
+    fn group_paths_for_index(&self, ix: usize) -> Option<Vec<PathBuf>> {
+        let header_ix = self
+            .contents
+            .project_header_indices
+            .iter()
+            .rev()
+            .find(|header_ix| **header_ix <= ix)?;
+        match self.contents.entries.get(*header_ix)? {
+            ListEntry::ProjectHeader { key, .. } => Some(key.path_list().paths().to_vec()),
+            _ => None,
+        }
+    }
+
+    /// Moves the dragged row to the position of the row at `target_ix` and
+    /// remembers the group's resulting order.
+    fn move_row(&mut self, dragged: &DraggedSidebarRow, target_ix: usize, cx: &mut Context<Self>) {
+        let Some(target_key) = self
+            .contents
+            .entries
+            .get(target_ix)
+            .and_then(ListEntry::row_key)
+        else {
+            return;
+        };
+        if target_key == dragged.key
+            || self.group_paths_for_index(target_ix).as_ref() != Some(&dragged.project_paths)
+        {
+            return;
+        }
+        let Some(header_ix) = self
+            .contents
+            .project_header_indices
+            .iter()
+            .rev()
+            .find(|header_ix| **header_ix <= target_ix)
+            .copied()
+        else {
+            return;
+        };
+        let group_end = self
+            .contents
+            .project_header_indices
+            .iter()
+            .find(|next_header_ix| **next_header_ix > header_ix)
+            .copied()
+            .unwrap_or(self.contents.entries.len());
+        let mut row_keys: Vec<SidebarRowKey> = self
+            .contents
+            .entries
+            .get(header_ix + 1..group_end)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(ListEntry::row_key)
+            .collect();
+        let Some(from) = row_keys.iter().position(|key| *key == dragged.key) else {
+            return;
+        };
+        let Some(to) = row_keys.iter().position(|key| *key == target_key) else {
+            return;
+        };
+        // Removing first means inserting at `to` lands after the target when
+        // dragging down and before it when dragging up.
+        let moved_key = row_keys.remove(from);
+        row_keys.insert(to, moved_key);
+        self.manual_row_orders
+            .insert(dragged.project_paths.clone(), row_keys);
+        self.selection = None;
+        self.hovered_thread_index = None;
+        self.update_entries(cx);
+        self.serialize(cx);
+        cx.notify();
     }
 
     fn render_remote_project_icon(
@@ -4668,12 +4942,14 @@ impl Sidebar {
         // Find the group header for the current selection.
         let header_ix = match self.contents.entries.get(ix) {
             Some(ListEntry::ProjectHeader { .. }) => Some(ix),
-            Some(ListEntry::Thread(_) | ListEntry::Terminal(_) | ListEntry::File(_)) => (0..ix).rev().find(|&i| {
-                matches!(
-                    self.contents.entries.get(i),
-                    Some(ListEntry::ProjectHeader { .. })
-                )
-            }),
+            Some(ListEntry::Thread(_) | ListEntry::Terminal(_) | ListEntry::File(_)) => {
+                (0..ix).rev().find(|&i| {
+                    matches!(
+                        self.contents.entries.get(i),
+                        Some(ListEntry::ProjectHeader { .. })
+                    )
+                })
+            }
             None => None,
         };
 
@@ -6098,10 +6374,14 @@ impl Sidebar {
         metadata.interacted_at.unwrap_or(metadata.updated_at)
     }
 
-    fn push_entries_by_display_time(
+    /// Pushes a project group's rows: open files first, then threads and
+    /// terminals newest first, unless the user arranged them by drag and drop.
+    fn push_group_rows(
         entries: &mut Vec<ListEntry>,
+        files: Vec<FileEntry>,
         terminals: Vec<TerminalEntry>,
         threads: Vec<Arc<ThreadEntry>>,
+        manual_row_order: Option<&[SidebarRowKey]>,
         current_session_ids: &mut HashSet<acp::SessionId>,
         current_thread_ids: &mut HashSet<agent_ui::ThreadId>,
     ) {
@@ -6116,11 +6396,20 @@ impl Sidebar {
             }
         }
 
-        let row_entries = terminals
+        let mut row_entries: Vec<ListEntry> = files
             .into_iter()
-            .map(ListEntry::Terminal)
-            .chain(threads.into_iter().map(ListEntry::Thread))
-            .sorted_by_key(|right| std::cmp::Reverse(display_time(right)));
+            .map(ListEntry::File)
+            .chain(
+                terminals
+                    .into_iter()
+                    .map(ListEntry::Terminal)
+                    .chain(threads.into_iter().map(ListEntry::Thread))
+                    .sorted_by_key(|right| std::cmp::Reverse(display_time(right))),
+            )
+            .collect();
+        if let Some(manual_row_order) = manual_row_order {
+            apply_manual_row_order(&mut row_entries, manual_row_order, ListEntry::row_key);
+        }
 
         for entry in row_entries {
             if let ListEntry::Thread(thread) = &entry {
@@ -7077,7 +7366,12 @@ impl Sidebar {
 
     /// Shows a center-pane item in the main area: collapses the agent panel
     /// and activates and focuses the item in its pane.
-    fn activate_file_entry(&mut self, file: &FileEntry, window: &mut Window, cx: &mut Context<Self>) {
+    fn activate_file_entry(
+        &mut self,
+        file: &FileEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let workspace = file.workspace.clone();
         self.activate_workspace(&workspace, window, cx);
         let pane = file.pane.upgrade();
@@ -7538,14 +7832,12 @@ impl Sidebar {
         let ix = self.selection?;
         match self.contents.entries.get(ix) {
             Some(ListEntry::ProjectHeader { key, .. }) => Some(key.clone()),
-            Some(ListEntry::Thread(_) | ListEntry::Terminal(_) | ListEntry::File(_)) => {
-                (0..ix)
-                    .rev()
-                    .find_map(|i| match self.contents.entries.get(i) {
-                        Some(ListEntry::ProjectHeader { key, .. }) => Some(key.clone()),
-                        _ => None,
-                    })
-            }
+            Some(ListEntry::Thread(_) | ListEntry::Terminal(_) | ListEntry::File(_)) => (0..ix)
+                .rev()
+                .find_map(|i| match self.contents.entries.get(i) {
+                    Some(ListEntry::ProjectHeader { key, .. }) => Some(key.clone()),
+                    _ => None,
+                }),
             _ => None,
         }
     }
@@ -8398,6 +8690,18 @@ impl WorkspaceSidebar for Sidebar {
                 SidebarView::ThreadList => SerializedSidebarView::ThreadList,
                 SidebarView::Archive(_) => SerializedSidebarView::History,
             },
+            row_orders: self
+                .manual_row_orders
+                .iter()
+                .map(|(project_paths, rows)| SerializedRowOrder {
+                    project_paths: project_paths.clone(),
+                    rows: rows
+                        .iter()
+                        .filter(|row| row.is_persistent())
+                        .cloned()
+                        .collect(),
+                })
+                .collect(),
         };
         serde_json::to_string(&serialized).ok()
     }
@@ -8417,6 +8721,12 @@ impl WorkspaceSidebar for Sidebar {
                 self.width = px(width).clamp(THREADS_LIST_MIN_WIDTH, THREADS_LIST_MAX_WIDTH);
                 self.width_set_by_user = true;
             }
+            self.manual_row_orders = serialized
+                .row_orders
+                .into_iter()
+                .map(|row_order| (row_order.project_paths, row_order.rows))
+                .collect();
+            self.schedule_update_entries(false, cx);
             if serialized.active_view == SerializedSidebarView::History {
                 cx.defer_in(window, |this, window, cx| {
                     this.show_archive(window, cx);
