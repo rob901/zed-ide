@@ -1566,6 +1566,69 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                 })
                 .detach_and_log_err(cx);
             }
+            OpenRequestKind::AgentSession {
+                agent_name,
+                session_id,
+                cwd,
+                title,
+            } => {
+                cx.spawn(async move |cx| {
+                    let multi_workspace =
+                        workspace::get_any_active_multi_workspace(app_state, cx.clone()).await?;
+
+                    multi_workspace.update(cx, |multi_workspace, window, cx| {
+                        // The session belongs to the project it was started in;
+                        // show it under that project when it is open here.
+                        let matching_workspace = cwd.as_ref().and_then(|cwd| {
+                            multi_workspace
+                                .workspaces()
+                                .find(|workspace| {
+                                    workspace
+                                        .read(cx)
+                                        .root_paths(cx)
+                                        .iter()
+                                        .any(|root| cwd.starts_with(root.as_ref()))
+                                })
+                                .cloned()
+                        });
+                        if let Some(workspace) = matching_workspace {
+                            multi_workspace.activate(workspace, None, window, cx);
+                        }
+                    })?;
+
+                    let panels_task = multi_workspace.update(cx, |multi_workspace, _, cx| {
+                        multi_workspace
+                            .workspace()
+                            .update(cx, |workspace, _| workspace.take_panels_task())
+                    })?;
+                    if let Some(task) = panels_task {
+                        task.await.log_err();
+                    }
+
+                    multi_workspace.update(cx, |multi_workspace, window, cx| {
+                        multi_workspace.workspace().update(cx, |workspace, cx| {
+                            if let Some(panel) = workspace.focus_panel::<AgentPanel>(window, cx) {
+                                panel.update(cx, |panel, cx| {
+                                    panel.open_external_agent_session(
+                                        agent_name,
+                                        session_id,
+                                        cwd.map(|cwd| workspace::PathList::new(&[cwd])),
+                                        title.map(Into::into),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            } else {
+                                log::warn!(
+                                    "zed://agent/session received but the AgentPanel is not \
+                                     registered (is `disable_ai` enabled?)"
+                                );
+                            }
+                        });
+                    })
+                })
+                .detach_and_log_err(cx);
+            }
             OpenRequestKind::InstallSkill { content } => {
                 cx.spawn(async move |cx| {
                     let multi_workspace =
