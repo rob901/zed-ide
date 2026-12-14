@@ -1811,6 +1811,32 @@ impl AgentPanel {
         }
     }
 
+    /// Zed Tabs: open an existing session of an external agent (e.g. a
+    /// Claude Code session forked by a script) as a new thread, by agent
+    /// server name and session id. Used by `zed://agent/session` links.
+    pub fn open_external_agent_session(
+        &mut self,
+        agent_name: String,
+        session_id: String,
+        work_dirs: Option<PathList>,
+        title: Option<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.external_thread_by_session(
+            Agent::Custom {
+                id: AgentId::new(agent_name),
+            },
+            acp_v2::SessionId::new(session_id),
+            work_dirs,
+            title,
+            true,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+    }
+
     fn external_thread_by_session(
         &mut self,
         agent: Agent,

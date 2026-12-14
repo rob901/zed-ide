@@ -4,6 +4,13 @@
 #
 #   script/build-zed-tabs.sh            build + package + install to /Applications
 #   script/build-zed-tabs.sh --no-build package the existing release binary only
+#   script/build-zed-tabs.sh --test     install as "Zed Tabs Test.app" instead, with
+#                                       its own data dir (~/.zed-tabs-test) and link
+#                                       scheme, so it can run beside the real one
+#
+# The app handles zedtabs:// links (zedtabs-test:// for the test app) the same
+# as zed:// links, e.g. zedtabs://agent/session?agent=claude-acp&id=<id>&cwd=<dir>
+# opens an existing Claude session as a new thread.
 #
 # The app uses Zed's "dev" release channel: its own bundle id
 # (dev.zed.Zed-Dev) and its own workspace/thread database, separate from
@@ -13,13 +20,29 @@ set -euo pipefail
 
 ZED_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Zed Tabs"
+BUNDLE_ID="dev.zed.Zed-Dev"
+URL_SCHEME="zedtabs"
+DATA_DIR=""
+BUILD=1
+for arg in "$@"; do
+  case "$arg" in
+    --no-build) BUILD=0 ;;
+    --test)
+      APP_NAME="Zed Tabs Test"
+      BUNDLE_ID="dev.zed.Zed-Tabs-Test"
+      URL_SCHEME="zedtabs-test"
+      DATA_DIR="$HOME/.zed-tabs-test"
+      ;;
+    *) echo "unknown option: $arg" >&2; exit 2 ;;
+  esac
+done
 INSTALL_DIR="/Applications"
 APP="$INSTALL_DIR/$APP_NAME.app"
 CARGO="$HOME/.cargo/bin/cargo"
 
 cd "$ZED_DIR"
 
-if [[ "${1:-}" != "--no-build" ]]; then
+if (( BUILD )); then
   # runtime_shaders compiles Metal shaders at launch, so full Xcode isn't needed.
   "$CARGO" build --release -p zed --features gpui_platform/runtime_shaders
 fi
@@ -30,6 +53,21 @@ BIN="$ZED_DIR/target/release/zed"
 STAGE="$(mktemp -d)/$APP_NAME.app"
 mkdir -p "$STAGE/Contents/MacOS" "$STAGE/Contents/Resources"
 cp "$BIN" "$STAGE/Contents/MacOS/zed"
+EXECUTABLE="zed"
+if [[ -n "$DATA_DIR" ]]; then
+  # The test app keeps its own settings, database and agent installs. A
+  # launcher passes --user-data-dir and then execs zed so it is the same
+  # process macOS hands links to.
+  mkdir -p "$DATA_DIR/config"
+  [[ -f "$DATA_DIR/config/settings.json" ]] || cp "$HOME/.config/zed/settings.json" "$DATA_DIR/config/settings.json"
+  [[ -f "$DATA_DIR/config/keymap.json" || ! -f "$HOME/.config/zed/keymap.json" ]] || cp "$HOME/.config/zed/keymap.json" "$DATA_DIR/config/keymap.json"
+  cat > "$STAGE/Contents/MacOS/zed-test-launcher" <<LAUNCHER
+#!/bin/sh
+exec "\$(dirname "\$0")/zed" --user-data-dir "$DATA_DIR" "\$@"
+LAUNCHER
+  chmod +x "$STAGE/Contents/MacOS/zed-test-launcher"
+  EXECUTABLE="zed-test-launcher"
+fi
 cp crates/zed/resources/Document.icns "$STAGE/Contents/Resources/Document.icns"
 ICONSET="$(mktemp -d)/AppIcon.iconset"
 mkdir -p "$ICONSET"
@@ -49,9 +87,9 @@ cat > "$STAGE/Contents/Info.plist" <<PLIST
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleDisplayName</key><string>$APP_NAME</string>
-  <key>CFBundleExecutable</key><string>zed</string>
+  <key>CFBundleExecutable</key><string>$EXECUTABLE</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>CFBundleIdentifier</key><string>dev.zed.Zed-Dev</string>
+  <key>CFBundleIdentifier</key><string>$BUNDLE_ID</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>$APP_NAME</string>
   <key>CFBundlePackageType</key><string>APPL</string>
@@ -60,6 +98,14 @@ cat > "$STAGE/Contents/Info.plist" <<PLIST
   <key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>CFBundleURLName</key><string>$APP_NAME</string>
+      <key>CFBundleURLSchemes</key><array><string>$URL_SCHEME</string></array>
+    </dict>
+  </array>
 $(cat crates/zed/resources/info/Permissions.plist)
 </dict>
 </plist>
@@ -74,4 +120,6 @@ if [[ -d "$APP" ]]; then
   rm -rf "$APP"
 fi
 mv "$STAGE" "$APP"
-echo "Installed $APP"
+# Register the bundle so its link scheme works without launching it first.
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
+echo "Installed $APP ($URL_SCHEME:// links)"

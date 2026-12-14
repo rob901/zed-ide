@@ -60,6 +60,12 @@ pub enum OpenRequestKind {
     AgentPanel {
         external_source_prompt: Option<ExternalSourcePrompt>,
     },
+    AgentSession {
+        agent_name: String,
+        session_id: String,
+        cwd: Option<PathBuf>,
+        title: Option<String>,
+    },
     InstallSkill {
         /// Full `SKILL.md` contents embedded in a `zed://skill` share link.
         content: String,
@@ -96,6 +102,18 @@ impl std::fmt::Debug for OpenRequestKind {
             } => f
                 .debug_struct("AgentPanel")
                 .field("external_source_prompt", external_source_prompt)
+                .finish(),
+            Self::AgentSession {
+                agent_name,
+                session_id,
+                cwd,
+                title,
+            } => f
+                .debug_struct("AgentSession")
+                .field("agent_name", agent_name)
+                .field("session_id", session_id)
+                .field("cwd", cwd)
+                .field("title", title)
                 .finish(),
             Self::InstallSkill { content } => f
                 .debug_struct("InstallSkill")
@@ -155,6 +173,13 @@ impl OpenRequest {
         }
 
         for url in request.urls {
+            // Zed Tabs registers its own schemes so its links don't open the
+            // regular Zed install, which owns `zed://`.
+            let url = ["zedtabs://", "zedtabs-test://"]
+                .into_iter()
+                .find_map(|scheme| url.strip_prefix(scheme))
+                .map(|rest| format!("zed://{rest}"))
+                .unwrap_or(url);
             if let Some(server_name) = url.strip_prefix("zed-cli://") {
                 this.kind = Some(OpenRequestKind::CliConnection(connect_to_cli(server_name)?));
             } else if let Some(action_index) = url.strip_prefix("zed-dock-action://") {
@@ -228,7 +253,38 @@ impl OpenRequest {
     }
 
     fn parse_agent_url(&mut self, agent_path: &str) {
-        // Format: "" or "?prompt=<text>".
+        // Format: "" or "?prompt=<text>", or
+        // "/session?agent=<server name>&id=<session id>[&cwd=<dir>][&title=<text>]".
+        if let Some(query) = agent_path.strip_prefix("/session?") {
+            let mut agent_name = None;
+            let mut session_id = None;
+            let mut cwd = None;
+            let mut title = None;
+            for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+                let value = value.into_owned();
+                match key.as_ref() {
+                    "agent" => agent_name = Some(value),
+                    "id" => session_id = Some(value),
+                    "cwd" => cwd = Some(PathBuf::from(value)),
+                    "title" => title = Some(value),
+                    _ => {}
+                }
+            }
+            match (agent_name, session_id) {
+                (Some(agent_name), Some(session_id))
+                    if !agent_name.is_empty() && !session_id.is_empty() =>
+                {
+                    self.kind = Some(OpenRequestKind::AgentSession {
+                        agent_name,
+                        session_id,
+                        cwd,
+                        title,
+                    });
+                }
+                _ => log::error!("zed://agent/session link needs both `agent` and `id`"),
+            }
+            return;
+        }
         let agent_path = agent_path.trim_prefix('/');
         let external_source_prompt = agent_path.strip_prefix('?').and_then(|query| {
             url::form_urlencoded::parse(query.as_bytes())
