@@ -1414,6 +1414,44 @@ async fn restore_local_windows(
     restored_in_time
 }
 
+/// Finds the open workspace whose project folder contains `path`, preferring
+/// the most specific (deepest) folder when projects are nested.
+fn window_and_workspace_for_path(
+    path: &Path,
+    cx: &App,
+) -> Option<(
+    WindowHandle<MultiWorkspace>,
+    gpui::Entity<workspace::Workspace>,
+)> {
+    let mut best: Option<(
+        usize,
+        WindowHandle<MultiWorkspace>,
+        gpui::Entity<workspace::Workspace>,
+    )> = None;
+    for window_handle in cx
+        .windows()
+        .into_iter()
+        .filter_map(|window| window.downcast::<MultiWorkspace>())
+    {
+        let Ok(multi_workspace) = window_handle.read(cx) else {
+            continue;
+        };
+        for workspace in multi_workspace.workspaces() {
+            for root in workspace.read(cx).root_paths(cx) {
+                let depth = root.components().count();
+                if path.starts_with(root.as_ref())
+                    && best
+                        .as_ref()
+                        .is_none_or(|(best_depth, _, _)| depth > *best_depth)
+                {
+                    best = Some((depth, window_handle, workspace.clone()));
+                }
+            }
+        }
+    }
+    best.map(|(_, window_handle, workspace)| (window_handle, workspace))
+}
+
 fn window_of_project(project: EntityId, cx: &App) -> Option<WindowHandle<MultiWorkspace>> {
     cx.windows()
         .into_iter()
@@ -1571,30 +1609,39 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                 session_id,
                 cwd,
                 title,
+                prompt,
             } => {
                 cx.spawn(async move |cx| {
-                    let multi_workspace =
-                        workspace::get_any_active_multi_workspace(app_state, cx.clone()).await?;
-
-                    multi_workspace.update(cx, |multi_workspace, window, cx| {
-                        // The session belongs to the project it was started in;
-                        // show it under that project when it is open here.
-                        let matching_workspace = cwd.as_ref().and_then(|cwd| {
-                            multi_workspace
-                                .workspaces()
-                                .find(|workspace| {
-                                    workspace
-                                        .read(cx)
-                                        .root_paths(cx)
-                                        .iter()
-                                        .any(|root| cwd.starts_with(root.as_ref()))
-                                })
-                                .cloned()
-                        });
-                        if let Some(workspace) = matching_workspace {
-                            multi_workspace.activate(workspace, None, window, cx);
+                    // The session belongs to the project it was started in, so
+                    // it must open in the window holding that project, never in
+                    // whichever window happens to be frontmost.
+                    let project_window = cwd
+                        .as_ref()
+                        .and_then(|cwd| cx.update(|cx| window_and_workspace_for_path(cwd, cx)));
+                    let multi_workspace = match (project_window, cwd.as_ref()) {
+                        (Some((window_handle, workspace)), _) => {
+                            window_handle.update(cx, |multi_workspace, window, cx| {
+                                window.activate_window();
+                                multi_workspace.activate(workspace, None, window, cx);
+                            })?;
+                            window_handle
                         }
-                    })?;
+                        (None, Some(cwd)) => {
+                            cx.update(|cx| {
+                                workspace::open_paths(
+                                    &[cwd.clone()],
+                                    app_state,
+                                    workspace::OpenOptions::default(),
+                                    cx,
+                                )
+                            })
+                            .await?
+                            .window
+                        }
+                        (None, None) => {
+                            workspace::get_any_active_multi_workspace(app_state, cx.clone()).await?
+                        }
+                    };
 
                     let panels_task = multi_workspace.update(cx, |multi_workspace, _, cx| {
                         multi_workspace
@@ -1614,6 +1661,7 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                                         session_id,
                                         cwd.map(|cwd| workspace::PathList::new(&[cwd])),
                                         title.map(Into::into),
+                                        prompt,
                                         window,
                                         cx,
                                     );

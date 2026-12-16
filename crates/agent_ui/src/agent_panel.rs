@@ -1820,21 +1820,24 @@ impl AgentPanel {
         session_id: String,
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
+        prompt: Option<ExternalSourcePrompt>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.external_thread_by_session(
+        let thread = self.create_agent_thread_with_server_for_external_session(
             Agent::Custom {
                 id: AgentId::new(agent_name),
             },
+            None,
             acp_v2::SessionId::new(session_id),
             work_dirs,
             title,
-            true,
+            prompt.map(AgentInitialContent::from),
             AgentThreadSource::AgentPanel,
             window,
             cx,
         );
+        self.set_base_view(thread.into(), true, window, cx);
     }
 
     fn external_thread_by_session(

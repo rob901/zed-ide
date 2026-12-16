@@ -4,6 +4,9 @@
 #
 #   script/build-zed-tabs.sh            build + package + install to /Applications
 #   script/build-zed-tabs.sh --no-build package the existing release binary only
+#   ZED_TABS_INSTALL_DIR=~/Downloads script/build-zed-tabs.sh --no-build
+#                                       put the app somewhere else (e.g. to swap it
+#                                       in by hand while the current one is running)
 #   script/build-zed-tabs.sh --test     install as "Zed Tabs Test.app" instead, with
 #                                       its own data dir (~/.zed-tabs-test) and link
 #                                       scheme, so it can run beside the real one
@@ -36,7 +39,7 @@ for arg in "$@"; do
     *) echo "unknown option: $arg" >&2; exit 2 ;;
   esac
 done
-INSTALL_DIR="/Applications"
+INSTALL_DIR="${ZED_TABS_INSTALL_DIR:-/Applications}"
 APP="$INSTALL_DIR/$APP_NAME.app"
 CARGO="$HOME/.cargo/bin/cargo"
 
@@ -61,6 +64,7 @@ if [[ -n "$DATA_DIR" ]]; then
   mkdir -p "$DATA_DIR/config"
   [[ -f "$DATA_DIR/config/settings.json" ]] || cp "$HOME/.config/zed/settings.json" "$DATA_DIR/config/settings.json"
   [[ -f "$DATA_DIR/config/keymap.json" || ! -f "$HOME/.config/zed/keymap.json" ]] || cp "$HOME/.config/zed/keymap.json" "$DATA_DIR/config/keymap.json"
+  [[ -d "$DATA_DIR/config/themes" || ! -d "$HOME/.config/zed/themes" ]] || cp -R "$HOME/.config/zed/themes" "$DATA_DIR/config/themes"
   cat > "$STAGE/Contents/MacOS/zed-test-launcher" <<LAUNCHER
 #!/bin/sh
 exec "\$(dirname "\$0")/zed" --user-data-dir "$DATA_DIR" "\$@"
@@ -121,5 +125,6 @@ if [[ -d "$APP" ]]; then
 fi
 mv "$STAGE" "$APP"
 # Register the bundle so its link scheme works without launching it first.
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
+# A copy staged elsewhere registers itself once moved and launched.
+[[ "$INSTALL_DIR" == /Applications ]] && /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
 echo "Installed $APP ($URL_SCHEME:// links)"
