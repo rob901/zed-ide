@@ -65,6 +65,8 @@ pub enum OpenRequestKind {
         session_id: String,
         cwd: Option<PathBuf>,
         title: Option<String>,
+        /// Pre-filled (never auto-sent) message for the opened thread.
+        prompt: Option<ExternalSourcePrompt>,
     },
     InstallSkill {
         /// Full `SKILL.md` contents embedded in a `zed://skill` share link.
@@ -108,12 +110,14 @@ impl std::fmt::Debug for OpenRequestKind {
                 session_id,
                 cwd,
                 title,
+                prompt,
             } => f
                 .debug_struct("AgentSession")
                 .field("agent_name", agent_name)
                 .field("session_id", session_id)
                 .field("cwd", cwd)
                 .field("title", title)
+                .field("prompt", prompt)
                 .finish(),
             Self::InstallSkill { content } => f
                 .debug_struct("InstallSkill")
@@ -254,12 +258,13 @@ impl OpenRequest {
 
     fn parse_agent_url(&mut self, agent_path: &str) {
         // Format: "" or "?prompt=<text>", or
-        // "/session?agent=<server name>&id=<session id>[&cwd=<dir>][&title=<text>]".
+        // "/session?agent=<server name>&id=<session id>[&cwd=<dir>][&title=<text>][&prompt=<text>]".
         if let Some(query) = agent_path.strip_prefix("/session?") {
             let mut agent_name = None;
             let mut session_id = None;
             let mut cwd = None;
             let mut title = None;
+            let mut prompt = None;
             for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
                 let value = value.into_owned();
                 match key.as_ref() {
@@ -267,6 +272,7 @@ impl OpenRequest {
                     "id" => session_id = Some(value),
                     "cwd" => cwd = Some(PathBuf::from(value)),
                     "title" => title = Some(value),
+                    "prompt" => prompt = ExternalSourcePrompt::new(&value),
                     _ => {}
                 }
             }
@@ -279,6 +285,7 @@ impl OpenRequest {
                         session_id,
                         cwd,
                         title,
+                        prompt,
                     });
                 }
                 _ => log::error!("zed://agent/session link needs both `agent` and `id`"),
