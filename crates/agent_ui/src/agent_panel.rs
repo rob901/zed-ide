@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use crate::thread_metadata_store::PendingSidebarPlacements;
 use acp_thread::{AcpThread, AcpThreadEvent, MentionUri, line_range_suffix};
 use agent::{ContextServerRegistry, SharedThread, ThreadStore};
 use agent_client_protocol::v2::schema as acp_v2;
@@ -1814,6 +1815,8 @@ impl AgentPanel {
     /// Zed Tabs: open an existing session of an external agent (e.g. a
     /// Claude Code session forked by a script) as a new thread, by agent
     /// server name and session id. Used by `zed://agent/session` links.
+    /// With a `parent_session_id`, the sidebar places the new thread's row
+    /// directly under the parent's row.
     pub fn open_external_agent_session(
         &mut self,
         agent_name: String,
@@ -1821,9 +1824,16 @@ impl AgentPanel {
         work_dirs: Option<PathList>,
         title: Option<SharedString>,
         prompt: Option<ExternalSourcePrompt>,
+        parent_session_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(parent_session_id) = parent_session_id {
+            cx.default_global::<PendingSidebarPlacements>().0.insert(
+                acp_v2::SessionId::new(session_id.clone()),
+                acp_v2::SessionId::new(parent_session_id),
+            );
+        }
         let thread = self.create_agent_thread_with_server_for_external_session(
             Agent::Custom {
                 id: AgentId::new(agent_name),

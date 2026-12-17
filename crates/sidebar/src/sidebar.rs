@@ -9,7 +9,8 @@ use agent_ui::terminal_thread_metadata_store::{
     TerminalThreadMetadata, TerminalThreadMetadataStore, terminal_title_prefix,
 };
 use agent_ui::thread_metadata_store::{
-    ThreadMetadata, ThreadMetadataStore, WorktreePaths, worktree_info_from_thread_paths,
+    PendingSidebarPlacements, ThreadMetadata, ThreadMetadataStore, WorktreePaths,
+    worktree_info_from_thread_paths,
 };
 use agent_ui::threads_archive_view::{
     ThreadsArchiveView, ThreadsArchiveViewEvent, format_history_entry_timestamp,
@@ -2412,6 +2413,10 @@ impl Sidebar {
             self.entry_shapes(multi_workspace.read(cx)).collect();
 
         self.rebuild_contents(cx);
+        if self.place_pending_rows(cx) {
+            while self.place_pending_rows(cx) {}
+            self.serialize(cx);
+        }
         self.refresh_refilled_draft_times(cx);
         self.refresh_draft_editor_observations(cx);
 
@@ -2758,6 +2763,81 @@ impl Sidebar {
             ListEntry::ProjectHeader { key, .. } => Some(key.path_list().paths().to_vec()),
             _ => None,
         }
+    }
+
+    /// Zed Tabs: places one thread opened from a session link with a `parent`
+    /// directly under its parent's row, and keeps the group's resulting order
+    /// as its manual order, as if the user had dragged it there. A thread whose
+    /// parent is not listed in the same group stays where new rows go.
+    /// Returns whether an order changed (the contents are rebuilt if so).
+    fn place_pending_rows(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(pending) = cx
+            .try_global::<PendingSidebarPlacements>()
+            .filter(|pending| !pending.0.is_empty())
+            .map(|pending| pending.0.clone())
+        else {
+            return false;
+        };
+
+        let mut seen = Vec::new();
+        let mut placement = None;
+        let header_indices = &self.contents.project_header_indices;
+        'groups: for (group_ix, header_ix) in header_indices.iter().enumerate() {
+            let group_end = header_indices
+                .get(group_ix + 1)
+                .copied()
+                .unwrap_or(self.contents.entries.len());
+            let Some(ListEntry::ProjectHeader { key, .. }) = self.contents.entries.get(*header_ix)
+            else {
+                continue;
+            };
+            let rows = &self.contents.entries[header_ix + 1..group_end];
+            let key_for_session = |session_id: &acp::SessionId| {
+                rows.iter().find_map(|row| match row {
+                    ListEntry::Thread(thread)
+                        if thread.metadata.session_id.as_ref() == Some(session_id) =>
+                    {
+                        row.row_key()
+                    }
+                    _ => None,
+                })
+            };
+            for (child, parent) in &pending {
+                let Some(child_key) = key_for_session(child) else {
+                    continue;
+                };
+                seen.push(child.clone());
+                let Some(parent_key) = key_for_session(parent) else {
+                    continue;
+                };
+                let mut row_keys: Vec<SidebarRowKey> = rows
+                    .iter()
+                    .filter_map(ListEntry::row_key)
+                    .filter(|row_key| *row_key != child_key)
+                    .collect();
+                let Some(parent_ix) = row_keys.iter().position(|row_key| *row_key == parent_key)
+                else {
+                    continue;
+                };
+                row_keys.insert(parent_ix + 1, child_key);
+                placement = Some((key.path_list().paths().to_vec(), row_keys));
+                break 'groups;
+            }
+        }
+
+        if seen.is_empty() {
+            return false;
+        }
+        let pending = &mut cx.global_mut::<PendingSidebarPlacements>().0;
+        for child in &seen {
+            pending.remove(child);
+        }
+        let Some((project_paths, row_keys)) = placement else {
+            return false;
+        };
+        self.manual_row_orders.insert(project_paths, row_keys);
+        self.rebuild_contents(cx);
+        true
     }
 
     /// Moves the dragged row to the position of the row at `target_ix` and

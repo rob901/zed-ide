@@ -540,6 +540,14 @@ pub struct ArchivedGitWorktree {
     pub original_commit_hash: String,
 }
 
+/// Zed Tabs: sessions opened from a `zed://agent/session` link that named a
+/// parent session, keyed by the new session. The sidebar moves each one's row
+/// directly under its parent's row once both are listed, then forgets it.
+#[derive(Default)]
+pub struct PendingSidebarPlacements(pub HashMap<acp::SessionId, acp::SessionId>);
+
+impl Global for PendingSidebarPlacements {}
+
 /// The store holds all metadata needed to show threads in the sidebar/the archive.
 ///
 /// Listens to ConversationView events and updates metadata when the root thread changes.
