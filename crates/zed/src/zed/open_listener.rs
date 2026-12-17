@@ -67,6 +67,9 @@ pub enum OpenRequestKind {
         title: Option<String>,
         /// Pre-filled (never auto-sent) message for the opened thread.
         prompt: Option<ExternalSourcePrompt>,
+        /// Session this one was spun off from; its sidebar row goes directly
+        /// under the parent's row.
+        parent: Option<String>,
     },
     InstallSkill {
         /// Full `SKILL.md` contents embedded in a `zed://skill` share link.
@@ -111,6 +114,7 @@ impl std::fmt::Debug for OpenRequestKind {
                 cwd,
                 title,
                 prompt,
+                parent,
             } => f
                 .debug_struct("AgentSession")
                 .field("agent_name", agent_name)
@@ -118,6 +122,7 @@ impl std::fmt::Debug for OpenRequestKind {
                 .field("cwd", cwd)
                 .field("title", title)
                 .field("prompt", prompt)
+                .field("parent", parent)
                 .finish(),
             Self::InstallSkill { content } => f
                 .debug_struct("InstallSkill")
@@ -258,13 +263,14 @@ impl OpenRequest {
 
     fn parse_agent_url(&mut self, agent_path: &str) {
         // Format: "" or "?prompt=<text>", or
-        // "/session?agent=<server name>&id=<session id>[&cwd=<dir>][&title=<text>][&prompt=<text>]".
+        // "/session?agent=<server name>&id=<session id>[&cwd=<dir>][&title=<text>][&prompt=<text>][&parent=<session id>]".
         if let Some(query) = agent_path.strip_prefix("/session?") {
             let mut agent_name = None;
             let mut session_id = None;
             let mut cwd = None;
             let mut title = None;
             let mut prompt = None;
+            let mut parent = None;
             for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
                 let value = value.into_owned();
                 match key.as_ref() {
@@ -273,6 +279,7 @@ impl OpenRequest {
                     "cwd" => cwd = Some(PathBuf::from(value)),
                     "title" => title = Some(value),
                     "prompt" => prompt = ExternalSourcePrompt::new(&value),
+                    "parent" if !value.is_empty() => parent = Some(value),
                     _ => {}
                 }
             }
@@ -286,6 +293,7 @@ impl OpenRequest {
                         cwd,
                         title,
                         prompt,
+                        parent,
                     });
                 }
                 _ => log::error!("zed://agent/session link needs both `agent` and `id`"),

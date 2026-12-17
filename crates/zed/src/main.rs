@@ -1610,6 +1610,7 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                 cwd,
                 title,
                 prompt,
+                parent,
             } => {
                 cx.spawn(async move |cx| {
                     // The session belongs to the project it was started in, so
@@ -1662,6 +1663,7 @@ fn handle_open_request(request: OpenRequest, app_state: Arc<AppState>, cx: &mut 
                                         cwd.map(|cwd| workspace::PathList::new(&[cwd])),
                                         title.map(Into::into),
                                         prompt,
+                                        parent,
                                         window,
                                         cx,
                                     );
