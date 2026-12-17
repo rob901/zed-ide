@@ -323,10 +323,11 @@ impl RenderOnce for ThreadItem {
                     .color(Color::Muted),
             )
         } else if self.notified {
+            // Zed Tabs: finished while you weren't looking at it, not read yet.
             Some(
-                Icon::new(IconName::Circle)
+                Icon::new(IconName::Check)
                     .size(IconSize::Small)
-                    .color(Color::Accent),
+                    .color(Color::Success),
             )
         } else {
             None
@@ -349,6 +350,8 @@ impl RenderOnce for ThreadItem {
 
         let title = self.title;
         let highlight_positions = self.highlight_positions;
+        // Zed Tabs: an answered thread you haven't opened yet has a bold title.
+        let unread = self.notified;
 
         let title_label = if let Some(title_slot) = self.title_slot {
             title_slot
@@ -367,11 +370,13 @@ impl RenderOnce for ThreadItem {
         } else if highlight_positions.is_empty() {
             Label::new(title)
                 .when_some(self.title_label_color, |label, color| label.color(color))
+                .when(unread, |label| label.weight(gpui::FontWeight::BOLD))
                 .when(!opaque_window, |label| label.truncate())
                 .into_any_element()
         } else {
             HighlightedLabel::new(title, highlight_positions)
                 .when_some(self.title_label_color, |label, color| label.color(color))
+                .when(unread, |label| label.weight(gpui::FontWeight::BOLD))
                 .when(!opaque_window, |label| label.truncate())
                 .into_any_element()
         };

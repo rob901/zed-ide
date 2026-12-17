@@ -1045,6 +1045,9 @@ pub struct Sidebar {
     /// Row orders the user arranged by drag and drop, keyed by the project
     /// group's paths.
     manual_row_orders: HashMap<Vec<PathBuf>, Vec<SidebarRowKey>>,
+    /// Whether this window is in front. A thread that finishes while the
+    /// window is in the background is marked unread.
+    window_active: bool,
 }
 
 impl Sidebar {
@@ -1058,6 +1061,13 @@ impl Sidebar {
             .detach();
 
         AgentThreadWorktreeLabelFlag::watch(cx);
+
+        let window_active = window.is_window_active();
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.window_active = window.is_window_active();
+            this.update_entries(cx);
+        })
+        .detach();
 
         let mut previous_default_width =
             AgentSettings::get_global(cx).threads_sidebar.default_width;
@@ -1192,6 +1202,7 @@ impl Sidebar {
             import_banners_use_verbose_labels: None,
             cross_channel_import_channels: Vec::new(),
             manual_row_orders: HashMap::new(),
+            window_active,
         }
     }
 
@@ -2124,8 +2135,17 @@ impl Sidebar {
                                 .is_some_and(|active| active == entry.workspace())
                     });
 
+                    // Zed Tabs: a thread is only being read when it is the
+                    // active thread, the agent panel is showing (not a file
+                    // tab), and the window is in front.
+                    let is_in_view = is_active_thread
+                        && self.window_active
+                        && active_workspace
+                            .as_ref()
+                            .is_some_and(|workspace| AgentPanel::is_visible(workspace, cx));
+
                     if thread.status == AgentThreadStatus::Completed
-                        && !is_active_thread
+                        && !is_in_view
                         && session_id
                             .as_ref()
                             .and_then(|sid| old_statuses.get(sid))
@@ -2134,7 +2154,7 @@ impl Sidebar {
                         notified_threads.insert(thread.metadata.thread_id);
                     }
 
-                    if is_active_thread && !thread.is_background {
+                    if is_in_view && !thread.is_background {
                         notified_threads.remove(&thread.metadata.thread_id);
                     }
                 }
