@@ -3173,6 +3173,16 @@ fn setup_sidebar_with_agent_panel(
     (sidebar, panel)
 }
 
+/// Zed Tabs: the active thread only counts as read while the agent panel is
+/// showing and the window is in front, as when a user is looking at it.
+fn show_agent_panel_in_front(workspace: &Entity<Workspace>, cx: &mut gpui::VisualTestContext) {
+    workspace.update_in(cx, |workspace, window, cx| {
+        workspace.open_panel::<AgentPanel>(window, cx);
+        window.activate_window();
+    });
+    cx.run_until_parked();
+}
+
 #[gpui::test]
 async fn test_agent_panel_terminals_appear_in_sidebar_and_search(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/my-project", cx).await;
@@ -5606,6 +5616,8 @@ async fn test_parallel_threads_shown_with_live_status(cx: &mut TestAppContext) {
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+    show_agent_panel_in_front(&workspace, cx);
 
     // Open thread A and keep it generating.
     let connection = StubAgentConnection::new();
@@ -6963,6 +6975,8 @@ async fn test_thread_title_update_propagates_to_sidebar(cx: &mut TestAppContext)
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+    show_agent_panel_in_front(&workspace, cx);
 
     let connection = StubAgentConnection::new();
     connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
@@ -7017,6 +7031,8 @@ async fn test_rename_thread_from_sidebar_updates_title_override(cx: &mut TestApp
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+    show_agent_panel_in_front(&workspace, cx);
 
     let connection = StubAgentConnection::new();
     connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
@@ -7482,6 +7498,8 @@ async fn test_new_thread_button_works_after_adding_folder(cx: &mut TestAppContex
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+    show_agent_panel_in_front(&workspace, cx);
 
     // Start a thread and send a message so it has history.
     let connection = StubAgentConnection::new();
@@ -8013,6 +8031,8 @@ async fn test_cmd_n_shows_new_thread_entry(cx: &mut TestAppContext) {
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+    show_agent_panel_in_front(&workspace, cx);
 
     // Create a non-empty thread (has messages).
     let connection = StubAgentConnection::new();
@@ -8136,6 +8156,7 @@ async fn test_cmd_n_shows_new_thread_entry_in_absorbed_worktree(cx: &mut TestApp
         let workspace = mw.workspaces().nth(1).unwrap().clone();
         mw.activate(workspace, None, window, cx);
     });
+    show_agent_panel_in_front(&worktree_workspace, cx);
 
     // Create a non-empty thread in the worktree workspace.
     let connection = StubAgentConnection::new();
@@ -13930,6 +13951,8 @@ async fn test_startup_successful_restoration_no_spurious_draft(cx: &mut TestAppC
     let (multi_workspace, cx) =
         cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
     let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let workspace = multi_workspace.read_with(cx, |mw, _cx| mw.workspace().clone());
+    show_agent_panel_in_front(&workspace, cx);
 
     // Create and send a message to make a real thread.
     let connection = StubAgentConnection::new();
