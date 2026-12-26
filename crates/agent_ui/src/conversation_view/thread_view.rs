@@ -12055,6 +12055,7 @@ impl ThreadView {
                     MarkdownStyle::themed(MarkdownFont::Agent, window, cx),
                     cx,
                 )
+                .list_item_copy_buttons()
                 .into_any()
             }
         } else if let Some((resource, _)) = content.embedded_resource() {

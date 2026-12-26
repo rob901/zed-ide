@@ -1852,6 +1852,7 @@ pub struct MarkdownElement {
     on_mermaid_zoom: Option<MermaidZoomCallback>,
     image_resolver: Option<Box<dyn Fn(&str, &App) -> Option<ImageSource>>>,
     show_root_block_markers: bool,
+    list_item_copy_buttons: bool,
     autoscroll: AutoscrollBehavior,
     /// Test-only hook to observe the laid-out text when this element is
     /// rendered beneath a view, where the layout state isn't otherwise
@@ -1879,6 +1880,7 @@ impl MarkdownElement {
             on_mermaid_zoom: None,
             image_resolver: None,
             show_root_block_markers: false,
+            list_item_copy_buttons: false,
             autoscroll: AutoscrollBehavior::Propagate,
             #[cfg(test)]
             on_render: None,
@@ -1977,6 +1979,14 @@ impl MarkdownElement {
         resolver: impl Fn(&str, &App) -> Option<ImageSource> + 'static,
     ) -> Self {
         self.image_resolver = Some(Box::new(resolver));
+        self
+    }
+
+    /// Shows a copy button before each list item that can be referred to by a number
+    /// or label: numbered items, anything nested in them, and items whose text starts
+    /// with a label like `2a.`.
+    pub fn list_item_copy_buttons(mut self) -> Self {
+        self.list_item_copy_buttons = true;
         self
     }
 
@@ -3030,6 +3040,30 @@ impl Element for MarkdownElement {
                             );
                         }
                         MarkdownTag::Item => {
+                            let copy_button = self
+                                .list_item_copy_buttons
+                                .then(|| {
+                                    list_item_copy_text(
+                                        parsed_markdown.source(),
+                                        &parsed_markdown.events,
+                                        index,
+                                        builder.current_bullet_index(),
+                                        builder.is_in_ordered_list(),
+                                    )
+                                })
+                                .flatten()
+                                .map(|text| {
+                                    let line_height = self.style.paragraph_line_height.to_pixels(
+                                        builder.text_style().font_size,
+                                        window.rem_size(),
+                                    );
+                                    render_copy_list_item_button(
+                                        range.start,
+                                        text,
+                                        line_height,
+                                        &self.markdown,
+                                    )
+                                });
                             let bullet = if let Some((task_range, checked)) =
                                 task_list_marker_for_item(&parsed_markdown.events, index)
                             {
@@ -3067,6 +3101,16 @@ impl Element for MarkdownElement {
                                 div().child(format!("{}.", bullet_index)).into_any_element()
                             } else {
                                 div().child("•").into_any_element()
+                            };
+                            let bullet = match copy_button {
+                                Some(copy_button) => h_flex()
+                                    .flex_none()
+                                    .items_start()
+                                    .gap_1()
+                                    .child(copy_button)
+                                    .child(bullet)
+                                    .into_any_element(),
+                                None => bullet,
                             };
                             self.push_markdown_list_item(&mut builder, bullet, range, markdown_end);
                         }
@@ -3717,6 +3761,75 @@ fn render_wrap_code_block_button(
         })
 }
 
+/// Returns the text to copy for the list item starting at `item_index`, without its
+/// nested lists, or `None` if the item has no number or label to refer to it by.
+fn list_item_copy_text(
+    source: &str,
+    events: &[(Range<usize>, MarkdownEvent)],
+    item_index: usize,
+    bullet_index: Option<u64>,
+    is_in_ordered_list: bool,
+) -> Option<String> {
+    let content_events = events.get(item_index + 1..)?;
+    let start = content_events.first()?.0.start;
+    let end = content_events
+        .iter()
+        .find_map(|(range, event)| match event {
+            MarkdownEvent::Start(MarkdownTag::List(_)) => Some(range.start),
+            MarkdownEvent::End(MarkdownTagEnd::Item) => Some(range.end),
+            _ => None,
+        })?;
+    let text = source.get(start..end)?.trim();
+    if text.is_empty() || !(is_in_ordered_list || starts_with_item_label(text)) {
+        return None;
+    }
+    Some(match bullet_index {
+        Some(bullet_index) => format!("{bullet_index}. {text}"),
+        None => text.to_string(),
+    })
+}
+
+/// Whether the text starts with a label like `2a.` or `B.`.
+fn starts_with_item_label(text: &str) -> bool {
+    let Some((label, _)) = text.split_once(". ") else {
+        return false;
+    };
+    let letter = label.trim_start_matches(|character: char| character.is_ascii_digit());
+    let has_number = letter.len() < label.len();
+    let mut characters = letter.chars();
+    match (characters.next(), characters.next()) {
+        (Some(character), None) => {
+            character.is_ascii_uppercase() || has_number && character.is_ascii_lowercase()
+        }
+        _ => false,
+    }
+}
+
+fn render_copy_list_item_button(
+    item_start: usize,
+    text: String,
+    line_height: Pixels,
+    markdown: &Entity<Markdown>,
+) -> impl IntoElement {
+    let id = ElementId::NamedChild(
+        Arc::new(ElementId::from((
+            "copy-markdown-list-item",
+            markdown.entity_id(),
+        ))),
+        item_start.to_string().into(),
+    );
+    // A slot one line tall keeps the button level with the item's first line.
+    h_flex()
+        .debug_selector(|| format!("markdown_list_item_copy_{item_start}"))
+        .h(line_height)
+        .flex_none()
+        .child(
+            CopyButton::new(id, text)
+                .icon_size(IconSize::XSmall)
+                .tooltip_label("Copy Item"),
+        )
+}
+
 fn render_copy_code_block_button(
     id: usize,
     code: String,
@@ -4232,6 +4345,16 @@ impl MarkdownElementBuilder {
 
     fn push_list(&mut self, bullet_index: Option<u64>) {
         self.list_stack.push(ListStackEntry { bullet_index });
+    }
+
+    fn current_bullet_index(&self) -> Option<u64> {
+        self.list_stack.last()?.bullet_index
+    }
+
+    fn is_in_ordered_list(&self) -> bool {
+        self.list_stack
+            .iter()
+            .any(|entry| entry.bullet_index.is_some())
     }
 
     fn next_bullet_index(&mut self) -> Option<u64> {
@@ -8470,6 +8593,69 @@ mod tests {
             .find(|(text, _)| text == "afi b")
             .expect("paragraph should be shaped");
         assert_eq!(font_run_lengths, &[1, 1, 3]);
+    }
+
+    #[gpui::test]
+    fn test_list_item_copy_buttons(cx: &mut TestAppContext) {
+        struct ListItemTestView {
+            markdown: Entity<Markdown>,
+        }
+
+        impl Render for ListItemTestView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(
+                    MarkdownElement::new(self.markdown.clone(), MarkdownStyle::default())
+                        .list_item_copy_buttons(),
+                )
+            }
+        }
+
+        ensure_theme_initialized(cx);
+
+        let source = "- plain bullet\n- e.g. this one\n- 2a. labelled `code`\n- B. lettered\n\ntext\n\n\
+            3. first\n   - 3a. nested\n   - unlabelled\n3. second\n   wrapped\n";
+        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
+        let (_, cx) = cx.add_window_view(|_, _| ListItemTestView {
+            markdown: markdown.clone(),
+        });
+        cx.run_until_parked();
+
+        let item_starts = markdown.read_with(cx, |markdown, _| {
+            markdown
+                .parsed_markdown()
+                .events()
+                .iter()
+                .filter(|(_, event)| matches!(event, MarkdownEvent::Start(MarkdownTag::Item)))
+                .map(|(range, _)| range.start)
+                .collect::<Vec<_>>()
+        });
+        let mut copied = Vec::new();
+        for item_start in item_starts {
+            // `debug_bounds` only accepts `&'static str`, and leaking a few short
+            // strings is harmless in a test.
+            let selector: &'static str = format!("markdown_list_item_copy_{item_start}").leak();
+            let Some(bounds) = cx.debug_bounds(selector) else {
+                copied.push(None);
+                continue;
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string("not copied".into()));
+            cx.simulate_click(bounds.center(), gpui::Modifiers::default());
+            copied.push(cx.read_from_clipboard().and_then(|item| item.text()));
+        }
+
+        assert_eq!(
+            copied.iter().map(Option::as_deref).collect::<Vec<_>>(),
+            [
+                None,
+                None,
+                Some("2a. labelled `code`"),
+                Some("B. lettered"),
+                Some("3. first"),
+                Some("3a. nested"),
+                Some("unlabelled"),
+                Some("4. second\n   wrapped"),
+            ]
+        );
     }
 
     #[gpui::test]
