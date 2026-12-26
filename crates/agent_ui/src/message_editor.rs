@@ -8,6 +8,7 @@ use crate::{
         PromptLocalCommand, SlashCommandCompletion,
     },
     mention_set::{Mention, MentionImage, MentionSet, insert_crease_for_mention},
+    spell_checker::{SpellChecker, misspelled_ranges, system_spell_checker},
 };
 use acp_thread::{AgentDescriptionFormat, MentionUri};
 use agent::ThreadStore;
@@ -19,14 +20,14 @@ use editor::{
     EditorStyle, Inlay, MultiBuffer, MultiBufferOffset, MultiBufferSnapshot, ToOffset,
     actions::{Copy, Cut, Paste},
     code_context_menus::CodeContextMenu,
-    display_map::{CreaseId, CreaseSnapshot},
+    display_map::{CreaseId, CreaseSnapshot, DisplayPoint, HighlightKey},
     scroll::Autoscroll,
 };
 use futures::{FutureExt as _, future::join_all};
 use gpui::{
     AppContext, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, Image, ImageFormat, KeyContext, SharedString, Subscription, Task, TaskExt,
-    TextStyle, WeakEntity,
+    Focusable, HighlightStyle, Image, ImageFormat, KeyContext, SharedString, Subscription, Task,
+    TaskExt, TextStyle, UnderlineStyle, WeakEntity,
 };
 use language::{Buffer, language_settings::InlayHintKind};
 use parking_lot::RwLock;
@@ -37,8 +38,8 @@ use project::{
 };
 use rope::Point;
 use settings::Settings;
-use std::{cmp::min, fmt::Write, ops::Range, rc::Rc, sync::Arc};
-use text::LineEnding;
+use std::{cmp::min, fmt::Write, ops::Range, rc::Rc, sync::Arc, time::Duration};
+use text::{Bias, LineEnding};
 use theme_settings::ThemeSettings;
 use ui::{ContextMenu, prelude::*};
 use util::paths::PathStyle;
@@ -232,8 +233,10 @@ pub struct MessageEditor {
     local_commands: SharedLocalCommands,
     agent_id: AgentId,
     thread_store: Option<Entity<ThreadStore>>,
+    spell_checker: Option<Rc<dyn SpellChecker>>,
     _subscriptions: Vec<Subscription>,
     _parse_slash_command_task: Task<()>,
+    _spell_check_task: Task<()>,
 }
 
 #[derive(Clone, Debug)]
@@ -285,6 +288,41 @@ fn command_input(command: &acp_v2::AvailableCommand) -> Option<&acp_v2::Availabl
 }
 
 const COMMAND_HINT_INLAY_ID: InlayId = InlayId::Hint(0);
+
+const SPELL_CHECK_DEBOUNCE: Duration = Duration::from_millis(250);
+const MAX_SPELLING_SUGGESTIONS: usize = 5;
+
+struct SpellingCorrections {
+    range: Range<editor::Anchor>,
+    word: String,
+    suggestions: Vec<String>,
+}
+
+fn spelling_corrections_at(
+    editor: &Editor,
+    point: DisplayPoint,
+    spell_checker: &dyn SpellChecker,
+    cx: &mut Context<Editor>,
+) -> Option<SpellingCorrections> {
+    let snapshot = editor.display_snapshot(cx);
+    let buffer_snapshot = snapshot.buffer_snapshot();
+    let offset = point.to_offset(&snapshot, Bias::Left);
+    let (_, ranges) = editor.text_highlights(HighlightKey::SpellingError, cx)?;
+    let range = ranges
+        .iter()
+        .find(|range| range.to_offset(buffer_snapshot).contains(&offset))?
+        .clone();
+    let word = buffer_snapshot
+        .text_for_range(range.clone())
+        .collect::<String>();
+    let mut suggestions = spell_checker.suggestions(&word);
+    suggestions.truncate(MAX_SPELLING_SUGGESTIONS);
+    Some(SpellingCorrections {
+        range,
+        word,
+        suggestions,
+    })
+}
 
 fn insert_mention_for_project_path(
     project_path: &ProjectPath,
@@ -510,6 +548,7 @@ impl MessageEditor {
             .upgrade()
             .map(|project| project.read(cx).languages().clone());
 
+        let message_editor = cx.weak_entity();
         let editor = cx.new(|cx| {
             let buffer = cx.new(|cx| {
                 let buffer = Buffer::local("", cx);
@@ -535,10 +574,30 @@ impl MessageEditor {
             });
             editor.register_addon(MessageEditorAddon::new());
 
-            editor.set_custom_context_menu(|editor, _point, window, cx| {
+            editor.set_custom_context_menu(move |editor, point, window, cx| {
                 let has_selection = editor.has_non_empty_selection(&editor.display_snapshot(cx));
 
-                Some(ContextMenu::build(window, cx, |menu, _, _| {
+                let corrections = message_editor
+                    .read_with(cx, |this, _| this.spell_checker.clone())
+                    .ok()
+                    .flatten()
+                    .filter(|_| !editor.read_only(cx))
+                    .and_then(|spell_checker| {
+                        spelling_corrections_at(editor, point, spell_checker.as_ref(), cx)
+                    });
+                let weak_editor = cx.weak_entity();
+                let message_editor = message_editor.clone();
+
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    let menu = match corrections {
+                        Some(corrections) => Self::add_spelling_entries(
+                            menu,
+                            corrections,
+                            weak_editor,
+                            message_editor,
+                        ),
+                        None => menu,
+                    };
                     menu.action("Cut", Box::new(editor::actions::Cut))
                         .action_disabled_when(
                             !has_selection,
@@ -569,7 +628,8 @@ impl MessageEditor {
             editor.set_completion_provider(Some(completion_provider.clone()))
         });
 
-        cx.on_focus_in(&editor.focus_handle(cx), window, |_, _, cx| {
+        cx.on_focus_in(&editor.focus_handle(cx), window, |this, window, cx| {
+            this.schedule_spell_check(window, cx);
             cx.emit(MessageEditorEvent::Focus)
         })
         .detach();
@@ -601,6 +661,15 @@ impl MessageEditor {
                         attempt: InputAttempt::Text(text.clone()),
                         cursor_offset,
                     });
+                }
+
+                // The word at the cursor is left alone while it's being typed, so moving
+                // the cursor can also change what should be underlined.
+                if matches!(
+                    event,
+                    EditorEvent::Edited { .. } | EditorEvent::SelectionsChanged { local: true }
+                ) {
+                    this.schedule_spell_check(window, cx);
                 }
 
                 if let EditorEvent::Edited { .. } = event
@@ -657,9 +726,100 @@ impl MessageEditor {
             local_commands,
             agent_id,
             thread_store,
+            spell_checker: system_spell_checker(),
             _subscriptions: subscriptions,
             _parse_slash_command_task: Task::ready(()),
+            _spell_check_task: Task::ready(()),
         }
+    }
+
+    fn add_spelling_entries(
+        mut menu: ContextMenu,
+        corrections: SpellingCorrections,
+        editor: WeakEntity<Editor>,
+        message_editor: WeakEntity<Self>,
+    ) -> ContextMenu {
+        let SpellingCorrections {
+            range,
+            word,
+            suggestions,
+        } = corrections;
+
+        for suggestion in suggestions {
+            let editor = editor.clone();
+            let range = range.clone();
+            menu = menu.entry(suggestion.clone(), None, move |window, cx| {
+                editor
+                    .update(cx, |editor, cx| {
+                        editor.transact(window, cx, |editor, _, cx| {
+                            editor.edit([(range.clone(), suggestion.as_str())], cx);
+                        });
+                    })
+                    .log_err();
+            });
+        }
+        menu.entry("Learn Spelling", None, move |window, cx| {
+            message_editor
+                .update(cx, |this, cx| {
+                    if let Some(spell_checker) = &this.spell_checker {
+                        spell_checker.learn_word(&word);
+                    }
+                    this.schedule_spell_check(window, cx);
+                })
+                .log_err();
+        })
+        .separator()
+    }
+
+    fn schedule_spell_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.spell_checker.is_none() {
+            return;
+        }
+        self._spell_check_task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(SPELL_CHECK_DEBOUNCE).await;
+            this.update_in(cx, |this, window, cx| this.check_spelling(window, cx))
+                .log_err();
+        });
+    }
+
+    fn check_spelling(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(spell_checker) = self.spell_checker.clone() else {
+            return;
+        };
+        self.editor.update(cx, |editor, cx| {
+            // Sent messages are also shown in message editors, and shouldn't be
+            // underlined unless the user is editing them.
+            if !editor.is_focused(window) || editor.read_only(cx) {
+                editor.clear_highlights(HighlightKey::SpellingError, cx);
+                return;
+            }
+
+            let snapshot = editor.display_snapshot(cx);
+            let buffer_snapshot = snapshot.buffer_snapshot();
+            let cursor = editor
+                .selections
+                .newest_anchor()
+                .head()
+                .to_offset(buffer_snapshot);
+            let ranges = misspelled_ranges(&buffer_snapshot.text(), spell_checker.as_ref())
+                .into_iter()
+                .map(|range| MultiBufferOffset(range.start)..MultiBufferOffset(range.end))
+                .filter(|range| range.end != cursor && !snapshot.intersects_fold(range.start))
+                .map(|range| {
+                    buffer_snapshot.anchor_after(range.start)
+                        ..buffer_snapshot.anchor_before(range.end)
+                })
+                .collect();
+            let style = HighlightStyle {
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(cx.theme().status().error),
+                    wavy: true,
+                }),
+                ..Default::default()
+            };
+            editor.highlight_text(HighlightKey::SpellingError, ranges, style, cx);
+        });
     }
 
     pub fn set_local_commands(&self, commands: Vec<PromptLocalCommand>) {
@@ -2344,9 +2504,9 @@ fn find_matching_bracket(text: &str, open: char, close: char) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::{ops::Range, path::Path, path::PathBuf, rc::Rc, sync::Arc};
+    use std::{cell::RefCell, ops::Range, path::Path, path::PathBuf, rc::Rc, sync::Arc};
 
-    use super::PromptLocalCommand;
+    use super::{PromptLocalCommand, SPELL_CHECK_DEBOUNCE, spelling_corrections_at};
     use acp_thread::{AgentDescriptionFormat, MentionUri};
     use agent::{ThreadStore, outline};
     use agent_client_protocol::v2::schema as acp_v2;
@@ -2354,6 +2514,7 @@ mod tests {
     use editor::{
         AnchorRangeExt as _, Editor, EditorMode, MultiBufferOffset, SelectionEffects,
         actions::{Cut, Paste},
+        display_map::{DisplayPoint, DisplayRow, HighlightKey},
     };
 
     use fs::FakeFs;
@@ -2369,7 +2530,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use text::Point;
-    use ui::{App, Context, IntoElement, Render, SharedString, Window};
+    use ui::{App, Context, ContextMenu, IntoElement, Render, SharedString, Window};
     use util::{path, paths::PathStyle, rel_path::rel_path};
     use workspace::{AppState, Item, MultiWorkspace, Workspace};
 
@@ -2380,6 +2541,7 @@ mod tests {
         message_editor::{
             Mention, MessageEditor, MessageEditorEvent, SessionCapabilities, parse_mention_links,
         },
+        spell_checker::SpellChecker,
     };
 
     #[test]
@@ -5937,6 +6099,128 @@ mod tests {
 
         cx.run_until_parked();
         (message_editor, cx)
+    }
+
+    struct FakeSpellChecker {
+        misspellings: RefCell<Vec<&'static str>>,
+    }
+
+    impl SpellChecker for FakeSpellChecker {
+        fn check(&self, text: &str) -> Vec<Range<usize>> {
+            let mut ranges = self
+                .misspellings
+                .borrow()
+                .iter()
+                .flat_map(|word| text.match_indices(word))
+                .map(|(index, word)| index..index + word.len())
+                .collect::<Vec<_>>();
+            ranges.sort_by_key(|range| range.start);
+            ranges
+        }
+
+        fn suggestions(&self, _word: &str) -> Vec<String> {
+            vec!["the".into()]
+        }
+
+        fn learn_word(&self, word: &str) {
+            self.misspellings
+                .borrow_mut()
+                .retain(|misspelling| *misspelling != word);
+        }
+    }
+
+    fn underlined_words(
+        message_editor: &Entity<MessageEditor>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<String> {
+        cx.executor().advance_clock(SPELL_CHECK_DEBOUNCE);
+        cx.run_until_parked();
+        let editor = message_editor.read_with(cx, |this, _| this.editor.clone());
+        editor.update(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            editor
+                .text_highlights(HighlightKey::SpellingError, cx)
+                .map(|(_, ranges)| {
+                    ranges
+                        .iter()
+                        .map(|range| snapshot.text_for_range(range.clone()).collect())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
+
+    #[gpui::test]
+    async fn test_spell_check(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message_editor, editor, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        let cx = &mut cx;
+        cx.run_until_parked();
+        message_editor.update_in(cx, |this, window, cx| {
+            window.blur(cx);
+            this.spell_checker = Some(Rc::new(FakeSpellChecker {
+                misspellings: RefCell::new(vec!["teh", "wrld"]),
+            }));
+            this.set_text("teh big wrld", window, cx);
+        });
+        assert!(
+            underlined_words(&message_editor, cx).is_empty(),
+            "an unfocused message should not be underlined"
+        );
+
+        editor.update_in(cx, |editor, window, cx| {
+            window.focus(&editor.focus_handle(cx), cx);
+            editor.move_to_end(&Default::default(), window, cx);
+        });
+        assert_eq!(
+            underlined_words(&message_editor, cx),
+            ["teh"],
+            "the word being typed should not be underlined"
+        );
+
+        editor.update_in(cx, |editor, window, cx| editor.insert(" ", window, cx));
+        assert_eq!(underlined_words(&message_editor, cx), ["teh", "wrld"]);
+
+        let corrections_at = |column, cx: &mut VisualTestContext| {
+            editor.update(cx, |editor, cx| {
+                let spell_checker = message_editor.read(cx).spell_checker.clone().unwrap();
+                spelling_corrections_at(
+                    editor,
+                    DisplayPoint::new(DisplayRow(0), column),
+                    spell_checker.as_ref(),
+                    cx,
+                )
+            })
+        };
+        assert!(corrections_at(5, cx).is_none());
+        let corrections = corrections_at(1, cx).unwrap();
+        assert_eq!(corrections.word, "teh");
+
+        let menu = cx.update(|window, cx| {
+            ContextMenu::build(window, cx, |menu, _, _| {
+                MessageEditor::add_spelling_entries(
+                    menu,
+                    corrections,
+                    editor.downgrade(),
+                    message_editor.downgrade(),
+                )
+            })
+        });
+        menu.update_in(cx, |menu, window, cx| {
+            menu.select_first(&Default::default(), window, cx);
+            menu.confirm(&Default::default(), window, cx);
+        });
+        assert_eq!(
+            message_editor.read_with(cx, |this, cx| this.text(cx)),
+            "the big wrld "
+        );
+        assert_eq!(underlined_words(&message_editor, cx), ["wrld"]);
+
+        message_editor.update_in(cx, |this, window, cx| {
+            this.spell_checker.as_ref().unwrap().learn_word("wrld");
+            this.schedule_spell_check(window, cx);
+        });
+        assert!(underlined_words(&message_editor, cx).is_empty());
     }
 
     #[gpui::test]

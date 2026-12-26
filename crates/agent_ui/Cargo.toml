@@ -121,6 +121,11 @@ zed_actions.workspace = true
 image.workspace = true
 reqwest_client = { workspace = true, optional = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2.workspace = true
+objc2-app-kit = { workspace = true, features = ["NSSpellChecker"] }
+objc2-foundation = { workspace = true, features = ["NSOrthography", "NSTextCheckingResult"] }
+
 [dev-dependencies]
 acp_thread = { workspace = true, features = ["test-support"] }
 agent = { workspace = true, features = ["test-support"] }
