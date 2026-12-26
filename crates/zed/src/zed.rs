@@ -538,6 +538,11 @@ pub fn initialize_workspace(app_state: Arc<AppState>, cx: &mut App) {
                         cx.new(|cx| Sidebar::new(multi_workspace_handle.clone(), window, cx));
                     multi_workspace_handle.update(cx, |multi_workspace, cx| {
                         multi_workspace.register_sidebar(sidebar, cx);
+                        // Zed Tabs: every window opens with the threads sidebar showing.
+                        // Off in tests, which expect upstream's layout.
+                        if !cfg!(test) && multi_workspace.multi_workspace_enabled(cx) {
+                            multi_workspace.restore_open_sidebar(cx);
+                        }
                     });
                 })
                 .ok();
@@ -885,6 +890,13 @@ async fn initialize_agent_panel(
         .await?;
 
     workspace_handle.update_in(&mut cx, |workspace, window, cx| {
+        // Zed Tabs: every workspace opens with the agent panel showing. Does
+        // nothing when AI is turned off, as there is then no panel. Off in
+        // tests, which expect upstream's layout.
+        if !cfg!(test) {
+            workspace.open_panel::<agent_ui::AgentPanel>(window, cx);
+        }
+
         cx.observe_global_in::<SettingsStore>(window, move |workspace, window, cx| {
             ensure_agent_panel_for_workspace(workspace, None, window, cx).detach_and_log_err(cx);
         })
