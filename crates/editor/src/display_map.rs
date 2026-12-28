@@ -182,6 +182,7 @@ pub enum HighlightKey {
     Rename,
     SearchWithinRange,
     SelectedTextHighlight,
+    SpellingAutoCorrection,
     SpellingError,
     SyntaxTreeView(usize),
     VimExchange,

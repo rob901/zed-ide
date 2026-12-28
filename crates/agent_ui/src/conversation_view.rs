@@ -7578,6 +7578,74 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_message_editor_can_be_resized_by_dragging(cx: &mut TestAppContext) {
+        init_test(cx);
+        let connection = StubAgentConnection::new();
+        connection.set_next_prompt_updates(vec![acp_v1::SessionUpdate::AgentMessageChunk(
+            acp_v1::ContentChunk::new("Response".into()),
+        )]);
+        let (conversation_view, cx) =
+            setup_full_size_conversation_and_send(connection, "Hello", cx).await;
+        cx.run_until_parked();
+
+        let handle_center = |cx: &mut VisualTestContext| {
+            cx.debug_bounds("message-editor-resize-handle")
+                .expect("the resize handle should be rendered")
+                .center()
+        };
+        let drag_by = |delta: Pixels, cx: &mut VisualTestContext| {
+            let start = handle_center(cx);
+            let end = start + gpui::point(px(0.), delta);
+            let modifiers = gpui::Modifiers::default();
+            cx.simulate_mouse_down(start, gpui::MouseButton::Left, modifiers);
+            // The first move only starts the drag.
+            cx.simulate_mouse_move(
+                start + gpui::point(px(0.), delta / 2.),
+                gpui::MouseButton::Left,
+                modifiers,
+            );
+            cx.simulate_mouse_move(end, gpui::MouseButton::Left, modifiers);
+            cx.simulate_mouse_up(end, gpui::MouseButton::Left, modifiers);
+            cx.run_until_parked();
+        };
+
+        let initial = handle_center(cx);
+        drag_by(px(-150.), cx);
+        assert_eq!(handle_center(cx).y, initial.y - px(150.));
+        drag_by(px(50.), cx);
+        assert_eq!(handle_center(cx).y, initial.y - px(100.));
+
+        let view = active_thread(&conversation_view, cx);
+        view.update(cx, |view, cx| view.set_editor_is_expanded(true, cx));
+        cx.run_until_parked();
+        assert!(handle_center(cx).y < initial.y - px(100.));
+        view.update(cx, |view, cx| view.set_editor_is_expanded(false, cx));
+        cx.run_until_parked();
+        assert_eq!(
+            handle_center(cx).y,
+            initial.y - px(100.),
+            "minimizing should return to the chosen height"
+        );
+
+        let position = handle_center(cx);
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 2,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position,
+            modifiers: gpui::Modifiers::default(),
+            click_count: 2,
+        });
+        cx.run_until_parked();
+        assert_eq!(handle_center(cx).y, initial.y);
+    }
+
+    #[gpui::test]
     async fn test_acp_server_exit_transitions_conversation_to_load_error_without_panic(
         cx: &mut TestAppContext,
     ) {
