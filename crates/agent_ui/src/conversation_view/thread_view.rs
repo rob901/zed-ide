@@ -9447,6 +9447,7 @@ impl ThreadView {
         &self,
         group: SharedString,
         is_preview: bool,
+        is_collapsed: bool,
         command: Entity<Markdown>,
         window: &Window,
         cx: &Context<Self>,
@@ -9459,6 +9460,43 @@ impl ThreadView {
             .and_then(|s| s.strip_suffix("\n```"))
             .unwrap_or(&command_source)
             .to_string();
+
+        // A search match inside the command can only be painted on the full
+        // markdown, so matching commands stay unfolded.
+        let collapsed_command = (is_collapsed && command.read(cx).search_highlights().is_empty())
+            .then(|| {
+                let command_text = command_text.trim();
+                let first_line = command_text.lines().next().unwrap_or_default().to_string();
+                let hidden_line_count = command_text.lines().count().saturating_sub(1);
+                h_flex()
+                    .debug_selector(|| "collapsed-command".into())
+                    .w_full()
+                    .pr_6()
+                    .gap_2()
+                    .child(
+                        div().min_w_0().overflow_hidden().child(
+                            Label::new(first_line)
+                                .buffer_font(cx)
+                                .size(LabelSize::Small)
+                                .truncate(),
+                        ),
+                    )
+                    .when(hidden_line_count > 0, |this| {
+                        let unit = if hidden_line_count == 1 {
+                            "line"
+                        } else {
+                            "lines"
+                        };
+                        this.child(
+                            div().flex_none().child(
+                                Label::new(format!("+{hidden_line_count} {unit}"))
+                                    .buffer_font(cx)
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                    })
+            });
 
         let mut style =
             MarkdownStyle::themed(MarkdownFont::Agent, window, cx).with_agent_buffer_font(cx);
@@ -9504,7 +9542,10 @@ impl ThreadView {
             .relative()
             .p_1p5()
             .when(is_preview, |this| this.pt_1().children(run_command_label))
-            .child(markdown_element)
+            .map(|this| match collapsed_command {
+                Some(collapsed_command) => this.child(collapsed_command),
+                None => this.child(markdown_element),
+            })
             .child(div().absolute().top_1().right_1().child(copy_button))
     }
 
@@ -9571,18 +9612,19 @@ impl ThreadView {
             .map(|path| path.display().to_string())
             .unwrap_or_else(|| "current directory".to_string());
 
-        let command_element = self.render_collapsible_command(
-            header_group.clone(),
-            false,
-            tool_call.label.clone(),
-            window,
-            cx,
-        );
-
         let is_expanded = self
             .entry_view_state
             .read(cx)
             .is_tool_call_expanded(&tool_call.id);
+
+        let command_element = self.render_collapsible_command(
+            header_group.clone(),
+            false,
+            !is_expanded && !needs_confirmation,
+            tool_call.label.clone(),
+            window,
+            cx,
+        );
 
         let truncated_tooltip = truncated_output.then(|| {
             if let Some(output) = output {
@@ -10186,6 +10228,7 @@ impl ThreadView {
                         self.render_collapsible_command(
                             card_header_id.clone(),
                             true,
+                            false,
                             tool_call.label.clone(),
                             window,
                             cx,
