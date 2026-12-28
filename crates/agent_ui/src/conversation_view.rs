@@ -16540,6 +16540,81 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn test_collapsed_terminal_card_folds_long_command(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| {
+            AgentSettings::override_global(
+                AgentSettings {
+                    expand_terminal_card: false,
+                    ..AgentSettings::get_global(cx).clone()
+                },
+                cx,
+            );
+        });
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        add_to_workspace_with_size(conversation_view.clone(), true, cx);
+        let thread_view = active_thread(&conversation_view, cx);
+        let thread = thread_view.read_with(cx, |view, _| view.thread.clone());
+        let command = (0..40)
+            .map(|line| format!("echo {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        thread.update(cx, |thread, cx| {
+            thread
+                .upsert_wire_tool_call(
+                    acp_v2::ToolCallUpdate::new("tool")
+                        .title(command)
+                        .kind(acp_v2::ToolKind::Execute)
+                        .status(acp_v2::ToolCallStatus::Completed)
+                        .content(vec![acp_v2::ToolCallContent::Terminal(
+                            acp_v2::Terminal::new("display"),
+                        )]),
+                    cx,
+                )
+                .expect("terminal tool call");
+        });
+        cx.run_until_parked();
+        let folded = cx
+            .debug_bounds("collapsed-command")
+            .expect("a collapsed card should fold its command");
+        assert!(folded.size.height < px(40.), "{:?}", folded.size);
+
+        let label = thread.read_with(cx, |thread, _| {
+            let (_, tool_call) = thread
+                .tool_call(&acp_v2::ToolCallId::new("tool"))
+                .expect("tool exists");
+            tool_call.label.clone()
+        });
+        label.update(cx, |label, cx| {
+            label.set_search_highlights(vec![4..8], None, cx)
+        });
+        thread_view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("collapsed-command").is_none(),
+            "a command with a search match should be shown in full",
+        );
+
+        label.update(cx, |label, cx| label.clear_search_highlights(cx));
+        thread_view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("collapsed-command").is_some());
+
+        thread_view.update(cx, |view, cx| {
+            view.entry_view_state.update(cx, |state, _| {
+                state.expand_tool_call(acp_v2::ToolCallId::new("tool"))
+            });
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("collapsed-command").is_none(),
+            "an expanded card should show the whole command",
+        );
+    }
+
+    #[gpui::test]
     async fn test_acp_owned_terminal_tool_card_is_interactive(cx: &mut TestAppContext) {
         init_test(cx);
         let (conversation_view, cx) =
