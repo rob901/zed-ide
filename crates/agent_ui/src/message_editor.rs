@@ -8,26 +8,30 @@ use crate::{
         PromptLocalCommand, SlashCommandCompletion,
     },
     mention_set::{Mention, MentionImage, MentionSet, insert_crease_for_mention},
-    spell_checker::{SpellChecker, misspelled_ranges, system_spell_checker},
+    spell_checker::{
+        SpellChecker, find_whole_word, misspelled_ranges, surrounding_token_range,
+        system_spell_checker,
+    },
 };
 use acp_thread::{AgentDescriptionFormat, MentionUri};
 use agent::ThreadStore;
 use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Result, anyhow};
 use base64::Engine as _;
+use collections::HashSet;
 use editor::{
     Addon, AnchorRangeExt, ContextMenuOptions, Editor, EditorElement, EditorEvent, EditorMode,
     EditorStyle, Inlay, MultiBuffer, MultiBufferOffset, MultiBufferSnapshot, ToOffset,
     actions::{Copy, Cut, Paste},
     code_context_menus::CodeContextMenu,
-    display_map::{CreaseId, CreaseSnapshot, DisplayPoint, HighlightKey},
+    display_map::{CreaseId, CreaseSnapshot, DisplayPoint, DisplaySnapshot, HighlightKey},
     scroll::Autoscroll,
 };
 use futures::{FutureExt as _, future::join_all};
 use gpui::{
     AppContext, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, Image, ImageFormat, KeyContext, SharedString, Subscription, Task,
-    TaskExt, TextStyle, UnderlineStyle, WeakEntity,
+    Focusable, HighlightStyle, Hsla, Image, ImageFormat, KeyContext, SharedString, Subscription,
+    Task, TaskExt, TextStyle, UnderlineStyle, WeakEntity,
 };
 use language::{Buffer, language_settings::InlayHintKind};
 use parking_lot::RwLock;
@@ -234,6 +238,12 @@ pub struct MessageEditor {
     agent_id: AgentId,
     thread_store: Option<Entity<ThreadStore>>,
     spell_checker: Option<Rc<dyn SpellChecker>>,
+    auto_corrections: Vec<AutoCorrection>,
+    /// Positions in words the user typed, as opposed to pasted, which are the only
+    /// ones that are auto-corrected.
+    typed_positions: Vec<editor::Anchor>,
+    /// Words whose auto-correction the user undid, which are then left alone.
+    rejected_auto_corrections: HashSet<String>,
     _subscriptions: Vec<Subscription>,
     _parse_slash_command_task: Task<()>,
     _spell_check_task: Task<()>,
@@ -291,22 +301,60 @@ const COMMAND_HINT_INLAY_ID: InlayId = InlayId::Hint(0);
 
 const SPELL_CHECK_DEBOUNCE: Duration = Duration::from_millis(250);
 const MAX_SPELLING_SUGGESTIONS: usize = 5;
+// Themes have no color that's reliably purple.
+const AUTO_CORRECTION_COLOR: Hsla = Hsla {
+    h: 0.76,
+    s: 0.8,
+    l: 0.62,
+    a: 1.,
+};
+
+struct AutoCorrection {
+    /// Biased outwards, so that it still covers the word after an undo or redo
+    /// replaces its text.
+    range: Range<editor::Anchor>,
+    original: String,
+    corrected: String,
+}
 
 struct SpellingCorrections {
     range: Range<editor::Anchor>,
+    /// The word as the user spelled it.
     word: String,
     suggestions: Vec<String>,
+    is_auto_corrected: bool,
 }
 
 fn spelling_corrections_at(
     editor: &Editor,
     point: DisplayPoint,
+    snapshot: &DisplaySnapshot,
     spell_checker: &dyn SpellChecker,
-    cx: &mut Context<Editor>,
+    auto_corrections: &[AutoCorrection],
+    cx: &App,
 ) -> Option<SpellingCorrections> {
-    let snapshot = editor.display_snapshot(cx);
     let buffer_snapshot = snapshot.buffer_snapshot();
-    let offset = point.to_offset(&snapshot, Bias::Left);
+    let offset = point.to_offset(snapshot, Bias::Left);
+
+    let text = buffer_snapshot.text();
+    let auto_correction = auto_corrections.iter().find_map(|correction| {
+        let range =
+            auto_correction_offsets(correction, &correction.corrected, &text, buffer_snapshot)?;
+        range.contains(&offset).then_some((range, correction))
+    });
+    if let Some((range, correction)) = auto_correction {
+        let mut suggestions = spell_checker.suggestions(&correction.original);
+        suggestions.retain(|suggestion| *suggestion != correction.corrected);
+        suggestions.truncate(MAX_SPELLING_SUGGESTIONS);
+        return Some(SpellingCorrections {
+            range: buffer_snapshot.anchor_after(range.start)
+                ..buffer_snapshot.anchor_before(range.end),
+            word: correction.original.clone(),
+            suggestions,
+            is_auto_corrected: true,
+        });
+    }
+
     let (_, ranges) = editor.text_highlights(HighlightKey::SpellingError, cx)?;
     let range = ranges
         .iter()
@@ -321,7 +369,19 @@ fn spelling_corrections_at(
         range,
         word,
         suggestions,
+        is_auto_corrected: false,
     })
+}
+
+fn auto_correction_offsets(
+    correction: &AutoCorrection,
+    word: &str,
+    text: &str,
+    snapshot: &MultiBufferSnapshot,
+) -> Option<Range<MultiBufferOffset>> {
+    let range = correction.range.to_offset(snapshot);
+    let range = find_whole_word(text, range.start.0..range.end.0, word)?;
+    Some(MultiBufferOffset(range.start)..MultiBufferOffset(range.end))
 }
 
 fn insert_mention_for_project_path(
@@ -578,12 +638,20 @@ impl MessageEditor {
                 let has_selection = editor.has_non_empty_selection(&editor.display_snapshot(cx));
 
                 let corrections = message_editor
-                    .read_with(cx, |this, _| this.spell_checker.clone())
-                    .ok()
-                    .flatten()
+                    .upgrade()
                     .filter(|_| !editor.read_only(cx))
-                    .and_then(|spell_checker| {
-                        spelling_corrections_at(editor, point, spell_checker.as_ref(), cx)
+                    .and_then(|message_editor| {
+                        let display_snapshot = editor.display_snapshot(cx);
+                        let this = message_editor.read(cx);
+                        let spell_checker = this.spell_checker.clone()?;
+                        spelling_corrections_at(
+                            editor,
+                            point,
+                            &display_snapshot,
+                            spell_checker.as_ref(),
+                            &this.auto_corrections,
+                            cx,
+                        )
                     });
                 let weak_editor = cx.weak_entity();
                 let message_editor = message_editor.clone();
@@ -663,6 +731,10 @@ impl MessageEditor {
                     });
                 }
 
+                if let EditorEvent::InputHandled { text, .. } = event {
+                    this.handle_typed_text(text, window, cx);
+                }
+
                 // The word at the cursor is left alone while it's being typed, so moving
                 // the cursor can also change what should be underlined.
                 if matches!(
@@ -727,6 +799,9 @@ impl MessageEditor {
             agent_id,
             thread_store,
             spell_checker: system_spell_checker(),
+            auto_corrections: Vec::new(),
+            typed_positions: Vec::new(),
+            rejected_auto_corrections: HashSet::default(),
             _subscriptions: subscriptions,
             _parse_slash_command_task: Task::ready(()),
             _spell_check_task: Task::ready(()),
@@ -743,20 +818,53 @@ impl MessageEditor {
             range,
             word,
             suggestions,
+            is_auto_corrected,
         } = corrections;
 
         for suggestion in suggestions {
             let editor = editor.clone();
+            let message_editor = message_editor.clone();
             let range = range.clone();
+            let word = word.clone();
             menu = menu.entry(suggestion.clone(), None, move |window, cx| {
-                editor
-                    .update(cx, |editor, cx| {
-                        editor.transact(window, cx, |editor, _, cx| {
-                            editor.edit([(range.clone(), suggestion.as_str())], cx);
-                        });
-                    })
-                    .log_err();
+                if is_auto_corrected {
+                    message_editor
+                        .update(cx, |this, cx| {
+                            this.replace_auto_corrected(
+                                range.clone(),
+                                &word,
+                                &suggestion,
+                                window,
+                                cx,
+                            );
+                        })
+                        .log_err();
+                } else {
+                    editor
+                        .update(cx, |editor, cx| {
+                            editor.transact(window, cx, |editor, _, cx| {
+                                editor.edit([(range.clone(), suggestion.as_str())], cx);
+                            });
+                        })
+                        .log_err();
+                }
             });
+        }
+        if is_auto_corrected {
+            let message_editor = message_editor.clone();
+            let range = range.clone();
+            let word = word.clone();
+            menu = menu.entry(
+                format!("Change Back to “{word}”"),
+                None,
+                move |window, cx| {
+                    message_editor
+                        .update(cx, |this, cx| {
+                            this.replace_auto_corrected(range.clone(), &word, &word, window, cx);
+                        })
+                        .log_err();
+                },
+            );
         }
         menu.entry("Learn Spelling", None, move |window, cx| {
             message_editor
@@ -764,11 +872,219 @@ impl MessageEditor {
                     if let Some(spell_checker) = &this.spell_checker {
                         spell_checker.learn_word(&word);
                     }
+                    if is_auto_corrected {
+                        this.replace_auto_corrected(range.clone(), &word, &word, window, cx);
+                    }
                     this.schedule_spell_check(window, cx);
                 })
                 .log_err();
         })
         .separator()
+    }
+
+    fn handle_typed_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.spell_checker.is_none() || self.editor.read(cx).read_only(cx) {
+            return;
+        }
+        let typed = text.trim_end();
+        if !typed.is_empty() {
+            let editor = self.editor.read(cx);
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let cursor = editor
+                .selections
+                .newest_anchor()
+                .head()
+                .to_offset(&snapshot);
+            let typed_end = MultiBufferOffset(cursor.0.saturating_sub(text.len() - typed.len()));
+            self.typed_positions
+                .push(snapshot.anchor_before(snapshot.clip_offset(typed_end, Bias::Left)));
+        }
+        // Finishing a word corrects it right away, as waiting for a pause in typing
+        // could let the prompt be sent first.
+        if text.ends_with(char::is_whitespace) {
+            self.check_spelling(window, cx);
+        }
+    }
+
+    /// Replaces a misspelled word, or an earlier correction of it. Passing the original
+    /// spelling as the replacement rejects the correction.
+    fn replace_auto_corrected(
+        &mut self,
+        range: Range<editor::Anchor>,
+        original: &str,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (range, snapshot) = self.editor.update(cx, |editor, cx| {
+            let snapshot = editor.buffer().read(cx).snapshot(cx);
+            let range = range.to_offset(&snapshot);
+            let start = range.start;
+            // Keeps undo from reverting the user's typing along with the correction.
+            editor.finalize_last_transaction(cx);
+            editor.transact(window, cx, |editor, _, cx| {
+                editor.edit([(range, replacement)], cx);
+            });
+            editor.finalize_last_transaction(cx);
+            (
+                start..start + replacement.len(),
+                editor.buffer().read(cx).snapshot(cx),
+            )
+        });
+
+        self.auto_corrections.retain(|correction| {
+            let other = correction.range.to_offset(&snapshot);
+            other.end <= range.start || range.end <= other.start
+        });
+        if replacement == original {
+            self.rejected_auto_corrections.insert(original.to_string());
+        } else {
+            self.auto_corrections.push(AutoCorrection {
+                range: snapshot.anchor_before(range.start)..snapshot.anchor_after(range.end),
+                original: original.to_string(),
+                corrected: replacement.to_string(),
+            });
+        }
+        self.highlight_auto_corrections(cx);
+    }
+
+    /// Drops corrections that the user has since undone, edited, or deleted.
+    fn refresh_auto_corrections(&mut self, cx: &mut Context<Self>) {
+        if self.auto_corrections.is_empty() {
+            return;
+        }
+        let snapshot = self.editor.read(cx).buffer().read(cx).snapshot(cx);
+        let text = snapshot.text();
+        let rejected = &mut self.rejected_auto_corrections;
+        self.auto_corrections.retain_mut(|correction| {
+            if let Some(range) =
+                auto_correction_offsets(correction, &correction.corrected, &text, &snapshot)
+            {
+                correction.range =
+                    snapshot.anchor_before(range.start)..snapshot.anchor_after(range.end);
+                return true;
+            }
+            if auto_correction_offsets(correction, &correction.original, &text, &snapshot).is_some()
+            {
+                rejected.insert(correction.original.clone());
+            }
+            false
+        });
+        self.highlight_auto_corrections(cx);
+    }
+
+    fn highlight_auto_corrections(&self, cx: &mut Context<Self>) {
+        let snapshot = self.editor.read(cx).buffer().read(cx).snapshot(cx);
+        let mut ranges = self
+            .auto_corrections
+            .iter()
+            .map(|correction| {
+                let range = correction.range.to_offset(&snapshot);
+                snapshot.anchor_after(range.start)..snapshot.anchor_before(range.end)
+            })
+            .collect::<Vec<_>>();
+        ranges.sort_by(|a, b| a.start.cmp(&b.start, &snapshot));
+        self.editor.update(cx, |editor, cx| {
+            if ranges.is_empty() {
+                editor.clear_highlights(HighlightKey::SpellingAutoCorrection, cx);
+                return;
+            }
+            let style = HighlightStyle {
+                underline: Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(AUTO_CORRECTION_COLOR),
+                    wavy: false,
+                }),
+                ..Default::default()
+            };
+            editor.highlight_text(HighlightKey::SpellingAutoCorrection, ranges, style, cx);
+        });
+    }
+
+    fn reset_auto_corrections(&mut self, cx: &mut Context<Self>) {
+        self.auto_corrections.clear();
+        self.typed_positions.clear();
+        self.rejected_auto_corrections.clear();
+        self.highlight_auto_corrections(cx);
+    }
+
+    /// Replaces misspelled words that the user has finished typing with the spell
+    /// checker's first suggestion.
+    fn auto_correct_typed_words(
+        &mut self,
+        spell_checker: &dyn SpellChecker,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.typed_positions.is_empty() {
+            return;
+        }
+        let snapshot = self
+            .editor
+            .update(cx, |editor, cx| editor.display_snapshot(cx));
+        let buffer_snapshot = snapshot.buffer_snapshot();
+        let text = buffer_snapshot.text();
+        let selections = self
+            .editor
+            .read(cx)
+            .selections
+            .disjoint_anchors()
+            .iter()
+            .map(|selection| (selection.start..selection.end).to_offset(buffer_snapshot))
+            .collect::<Vec<_>>();
+        // This looks at the whole token rather than the word, so that `mian` isn't
+        // corrected while `mian.rs` is being typed.
+        let is_being_typed = |token: &Range<usize>| {
+            selections
+                .iter()
+                .any(|selection| selection.start.0 <= token.end && token.start <= selection.end.0)
+        };
+
+        // Finished words are kept, since the system detects the language from context and
+        // may only recognize a misspelling once more text follows it.
+        let mut typed_tokens = HashSet::<Range<usize>>::default();
+        self.typed_positions.retain(|position| {
+            let offset = position.to_offset(buffer_snapshot).0;
+            let token = surrounding_token_range(&text, &(offset..offset));
+            // An offset at the start of a token is left over from deleted text.
+            token.start < offset && typed_tokens.insert(token)
+        });
+
+        let replacements = misspelled_ranges(&text, spell_checker)
+            .into_iter()
+            .filter_map(|range| {
+                let token = surrounding_token_range(&text, &range);
+                if is_being_typed(&token)
+                    || !typed_tokens.contains(&token)
+                    || snapshot.intersects_fold(MultiBufferOffset(range.start))
+                {
+                    return None;
+                }
+                let word = text.get(range.clone())?;
+                if self.rejected_auto_corrections.contains(word) {
+                    return None;
+                }
+                let is_already_corrected = self.auto_corrections.iter().any(|correction| {
+                    let corrected = correction.range.to_offset(buffer_snapshot);
+                    corrected.start.0 < range.end && range.start < corrected.end.0
+                });
+                if is_already_corrected {
+                    return None;
+                }
+                let suggestion = spell_checker
+                    .suggestions(word)
+                    .into_iter()
+                    .next()
+                    .filter(|suggestion| suggestion != word)?;
+                let anchors = buffer_snapshot.anchor_after(MultiBufferOffset(range.start))
+                    ..buffer_snapshot.anchor_before(MultiBufferOffset(range.end));
+                Some((anchors, word.to_string(), suggestion))
+            })
+            .collect::<Vec<_>>();
+
+        for (range, word, suggestion) in replacements {
+            self.replace_auto_corrected(range, &word, &suggestion, window, cx);
+        }
     }
 
     fn schedule_spell_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -786,6 +1102,13 @@ impl MessageEditor {
         let Some(spell_checker) = self.spell_checker.clone() else {
             return;
         };
+        self.refresh_auto_corrections(cx);
+        let editor = self.editor.read(cx);
+        if editor.is_focused(window) && !editor.read_only(cx) {
+            self.auto_correct_typed_words(spell_checker.as_ref(), window, cx);
+        }
+
+        let auto_corrections = &self.auto_corrections;
         self.editor.update(cx, |editor, cx| {
             // Sent messages are also shown in message editors, and shouldn't be
             // underlined unless the user is editing them.
@@ -805,6 +1128,12 @@ impl MessageEditor {
                 .into_iter()
                 .map(|range| MultiBufferOffset(range.start)..MultiBufferOffset(range.end))
                 .filter(|range| range.end != cursor && !snapshot.intersects_fold(range.start))
+                .filter(|range| {
+                    !auto_corrections.iter().any(|correction| {
+                        let corrected = correction.range.to_offset(buffer_snapshot);
+                        corrected.start < range.end && range.start < corrected.end
+                    })
+                })
                 .map(|range| {
                     buffer_snapshot.anchor_after(range.start)
                         ..buffer_snapshot.anchor_before(range.end)
@@ -1150,6 +1479,7 @@ impl MessageEditor {
             editor.clear(window, cx);
         });
         self.clear_mentions(cx);
+        self.reset_auto_corrections(cx);
     }
 
     fn clear_mentions(&mut self, cx: &mut Context<Self>) {
@@ -1918,6 +2248,7 @@ impl MessageEditor {
         self.editor
             .update(cx, |editor, cx| editor.set_text("", window, cx));
         self.clear_mentions(cx);
+        self.reset_auto_corrections(cx);
         self.insert_message_blocks(message, false, window, cx);
     }
 
@@ -6103,10 +6434,14 @@ mod tests {
 
     struct FakeSpellChecker {
         misspellings: RefCell<Vec<&'static str>>,
+        required_context: &'static str,
     }
 
     impl SpellChecker for FakeSpellChecker {
         fn check(&self, text: &str) -> Vec<Range<usize>> {
+            if !text.contains(self.required_context) {
+                return Vec::new();
+            }
             let mut ranges = self
                 .misspellings
                 .borrow()
@@ -6119,7 +6454,7 @@ mod tests {
         }
 
         fn suggestions(&self, _word: &str) -> Vec<String> {
-            vec!["the".into()]
+            vec!["the".into(), "tech".into()]
         }
 
         fn learn_word(&self, word: &str) {
@@ -6133,13 +6468,28 @@ mod tests {
         message_editor: &Entity<MessageEditor>,
         cx: &mut VisualTestContext,
     ) -> Vec<String> {
+        highlighted_words(message_editor, HighlightKey::SpellingError, cx)
+    }
+
+    fn auto_corrected_words(
+        message_editor: &Entity<MessageEditor>,
+        cx: &mut VisualTestContext,
+    ) -> Vec<String> {
+        highlighted_words(message_editor, HighlightKey::SpellingAutoCorrection, cx)
+    }
+
+    fn highlighted_words(
+        message_editor: &Entity<MessageEditor>,
+        key: HighlightKey,
+        cx: &mut VisualTestContext,
+    ) -> Vec<String> {
         cx.executor().advance_clock(SPELL_CHECK_DEBOUNCE);
         cx.run_until_parked();
         let editor = message_editor.read_with(cx, |this, _| this.editor.clone());
         editor.update(cx, |editor, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
             editor
-                .text_highlights(HighlightKey::SpellingError, cx)
+                .text_highlights(key, cx)
                 .map(|(_, ranges)| {
                     ranges
                         .iter()
@@ -6148,6 +6498,138 @@ mod tests {
                 })
                 .unwrap_or_default()
         })
+    }
+
+    #[gpui::test]
+    async fn test_auto_correct(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (message_editor, editor, mut cx) = setup_paste_test_message_editor(json!({}), cx).await;
+        let cx = &mut cx;
+        cx.run_until_parked();
+        message_editor.update_in(cx, |this, window, cx| {
+            this.spell_checker = Some(Rc::new(FakeSpellChecker {
+                misspellings: RefCell::new(vec!["teh", "wrld"]),
+                required_context: "",
+            }));
+            this.clear(window, cx);
+            window.focus(&this.focus_handle(cx), cx);
+        });
+        let text = |cx: &mut VisualTestContext| {
+            message_editor.read_with(cx, |this, cx| this.editor.read(cx).text(cx))
+        };
+        let choose_menu_entry = |index: usize, cx: &mut VisualTestContext| {
+            let corrections = editor
+                .update(cx, |editor, cx| {
+                    let display_snapshot = editor.display_snapshot(cx);
+                    let this = message_editor.read(cx);
+                    spelling_corrections_at(
+                        editor,
+                        DisplayPoint::new(DisplayRow(0), 1),
+                        &display_snapshot,
+                        this.spell_checker.as_deref().unwrap(),
+                        &this.auto_corrections,
+                        cx,
+                    )
+                })
+                .unwrap();
+            assert!(corrections.is_auto_corrected);
+            assert_eq!(corrections.word, "teh");
+            let menu = cx.update(|window, cx| {
+                ContextMenu::build(window, cx, |menu, _, _| {
+                    MessageEditor::add_spelling_entries(
+                        menu,
+                        corrections,
+                        editor.downgrade(),
+                        message_editor.downgrade(),
+                    )
+                })
+            });
+            menu.update_in(cx, |menu, window, cx| {
+                menu.select_first(&Default::default(), window, cx);
+                for _ in 0..index {
+                    menu.select_next(&Default::default(), window, cx);
+                }
+                menu.confirm(&Default::default(), window, cx);
+            });
+        };
+
+        cx.simulate_input("teh");
+        assert!(auto_corrected_words(&message_editor, cx).is_empty());
+        assert_eq!(text(cx), "teh", "the word being typed should be left alone");
+
+        cx.simulate_input(" ");
+        assert_eq!(text(cx), "the ", "a finished word is corrected right away");
+        cx.simulate_input("quick fox");
+        assert_eq!(text(cx), "the quick fox");
+        assert_eq!(auto_corrected_words(&message_editor, cx), ["the"]);
+        assert!(underlined_words(&message_editor, cx).is_empty());
+
+        choose_menu_entry(0, cx);
+        assert_eq!(text(cx), "tech quick fox");
+        assert_eq!(auto_corrected_words(&message_editor, cx), ["tech"]);
+
+        // The entries are now "the", "Change Back", and "Learn Spelling".
+        choose_menu_entry(1, cx);
+        assert_eq!(text(cx), "teh quick fox");
+        assert!(auto_corrected_words(&message_editor, cx).is_empty());
+        assert_eq!(underlined_words(&message_editor, cx), ["teh"]);
+
+        cx.simulate_input(" teh ");
+        assert_eq!(
+            text(cx),
+            "teh quick fox teh ",
+            "a rejected correction should not be made again"
+        );
+
+        message_editor.update_in(cx, |this, window, cx| this.clear(window, cx));
+        cx.simulate_input("teh ");
+        assert_eq!(text(cx), "the ");
+        assert_eq!(auto_corrected_words(&message_editor, cx), ["the"]);
+        message_editor.update_in(cx, |this, window, cx| this.clear(window, cx));
+        assert!(auto_corrected_words(&message_editor, cx).is_empty());
+
+        cx.simulate_input("a teh ");
+        assert_eq!(text(cx), "a the ");
+        editor.update_in(cx, |editor, window, cx| {
+            editor.undo(&Default::default(), window, cx)
+        });
+        assert_eq!(text(cx), "a teh ", "undo should only revert the correction");
+        assert!(auto_corrected_words(&message_editor, cx).is_empty());
+        assert_eq!(text(cx), "a teh ");
+
+        message_editor.update_in(cx, |this, window, cx| {
+            this.clear(window, cx);
+            this.spell_checker = Some(Rc::new(FakeSpellChecker {
+                misspellings: RefCell::new(vec!["teh"]),
+                required_context: "quick",
+            }));
+        });
+        cx.simulate_input("teh ");
+        assert_eq!(text(cx), "teh ");
+        cx.simulate_input("quick ");
+        assert_eq!(
+            text(cx),
+            "the quick ",
+            "a misspelling that's only recognized later should still be corrected"
+        );
+
+        message_editor.update_in(cx, |this, window, cx| {
+            this.clear(window, cx);
+            this.spell_checker = Some(Rc::new(FakeSpellChecker {
+                misspellings: RefCell::new(vec!["teh", "wrld"]),
+                required_context: "",
+            }));
+        });
+        editor.update_in(cx, |editor, window, cx| {
+            editor.insert("teh pasted ", window, cx)
+        });
+        cx.simulate_input("wrld. src/teh.rs `teh` ");
+        assert_eq!(underlined_words(&message_editor, cx), ["teh"]);
+        assert_eq!(
+            text(cx),
+            "teh pasted the. src/teh.rs `teh` ",
+            "pasted text and code should be left alone"
+        );
     }
 
     #[gpui::test]
@@ -6160,6 +6642,7 @@ mod tests {
             window.blur(cx);
             this.spell_checker = Some(Rc::new(FakeSpellChecker {
                 misspellings: RefCell::new(vec!["teh", "wrld"]),
+                required_context: "",
             }));
             this.set_text("teh big wrld", window, cx);
         });
@@ -6183,11 +6666,14 @@ mod tests {
 
         let corrections_at = |column, cx: &mut VisualTestContext| {
             editor.update(cx, |editor, cx| {
-                let spell_checker = message_editor.read(cx).spell_checker.clone().unwrap();
+                let display_snapshot = editor.display_snapshot(cx);
+                let this = message_editor.read(cx);
                 spelling_corrections_at(
                     editor,
                     DisplayPoint::new(DisplayRow(0), column),
-                    spell_checker.as_ref(),
+                    &display_snapshot,
+                    this.spell_checker.as_deref().unwrap(),
+                    &this.auto_corrections,
                     cx,
                 )
             })

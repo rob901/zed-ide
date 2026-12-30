@@ -33,9 +33,9 @@ use crate::ui::{
 use crate::unicode_confusables;
 
 use db::kvp::KeyValueStore;
-use gpui::List;
 use gpui::Stateful;
 use gpui::TaskExt;
+use gpui::{DragMoveEvent, EntityId, Global, List, MouseButton, MouseUpEvent, Pixels};
 use heapless::Vec as ArrayVec;
 use itertools::Itertools;
 use language_model::{
@@ -128,6 +128,80 @@ impl ThreadRecovery {
                 .map(|submission| (submission.content.as_ref(), &submission.state))
                 .collect(),
         })?)
+    }
+}
+
+const MESSAGE_EDITOR_HEIGHT_KEY: &str = "agent_message_editor_height";
+const MESSAGE_EDITOR_RESIZE_HANDLE_SIZE: Pixels = px(6.);
+const MIN_MESSAGE_EDITOR_HEIGHT: Pixels = px(100.);
+const MAX_MESSAGE_EDITOR_VIEWPORT_FRACTION: f32 = 0.8;
+
+/// The height the user dragged the message editor to, shared by all threads. Without
+/// one, the message editor sizes itself to its content.
+pub(super) struct MessageEditorHeight {
+    height: Option<Pixels>,
+    _save_task: Task<()>,
+}
+
+impl Global for MessageEditorHeight {}
+
+impl MessageEditorHeight {
+    fn load(cx: &mut App) {
+        if cx.has_global::<Self>() {
+            return;
+        }
+        let height = KeyValueStore::global(cx)
+            .read_kvp(MESSAGE_EDITOR_HEIGHT_KEY)
+            .log_err()
+            .flatten()
+            .and_then(|height| height.parse::<f32>().ok())
+            .filter(|height| height.is_finite())
+            .map(px);
+        cx.set_global(Self {
+            height,
+            _save_task: Task::ready(()),
+        });
+    }
+
+    pub(super) fn get(cx: &App) -> Option<Pixels> {
+        cx.try_global::<Self>().and_then(|this| this.height)
+    }
+
+    fn set(height: Option<Pixels>, cx: &mut App) {
+        if Self::get(cx) == height {
+            return;
+        }
+        let key_value_store = KeyValueStore::global(cx);
+        let save_task = cx.background_spawn({
+            let executor = cx.background_executor().clone();
+            async move {
+                // Dragging changes the height many times in a row.
+                executor.timer(SERIALIZATION_THROTTLE_TIME).await;
+                let key = MESSAGE_EDITOR_HEIGHT_KEY.to_string();
+                match height {
+                    Some(height) => {
+                        key_value_store
+                            .write_kvp(key, f32::from(height).to_string())
+                            .await
+                    }
+                    None => key_value_store.delete_kvp(key).await,
+                }
+                .log_err();
+            }
+        });
+        cx.set_global(Self {
+            height,
+            _save_task: save_task,
+        });
+    }
+}
+
+#[derive(Clone)]
+struct DraggedMessageEditorEdge(EntityId);
+
+impl Render for DraggedMessageEditorEdge {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
     }
 }
 
@@ -1262,6 +1336,12 @@ impl ThreadView {
                 })
                 .ok();
             }));
+        }));
+
+        MessageEditorHeight::load(cx);
+        subscriptions.push(cx.observe_global::<MessageEditorHeight>(|this, cx| {
+            this.sync_editor_mode(cx);
+            cx.notify();
         }));
 
         let current_submission = thread.read(cx).latest_submission_id();
@@ -5626,7 +5706,14 @@ impl ThreadView {
 
         let max_content_width = AgentSettings::get_global(cx).max_content_width;
         let has_messages = self.has_visible_conversation(cx);
-        let fills_container = !has_messages || editor_expanded;
+        let max_height = window.viewport_size().height * MAX_MESSAGE_EDITOR_VIEWPORT_FRACTION;
+        let fixed_height = if editor_expanded {
+            Some(max_height)
+        } else {
+            MessageEditorHeight::get(cx)
+                .map(|height| height.max(MIN_MESSAGE_EDITOR_HEIGHT).min(max_height))
+        };
+        let fills_container = !has_messages || fixed_height.is_some();
         let composer_is_read_only = self.message_editor.read(cx).editor().read(cx).read_only(cx);
         let discard_draft_button = composer_is_read_only.then(|| {
             div()
@@ -5655,7 +5742,10 @@ impl ThreadView {
                     this.on_action(cx.listener(Self::expand_message_editor))
                         .border_t_1()
                         .border_color(cx.theme().colors().border)
-                        .when(editor_expanded, |this| this.h(vh(0.8, window)))
+                        .relative()
+                        .when_some(fixed_height, |this, height| this.h(height))
+                        .on_drag_move(cx.listener(Self::resize_message_editor))
+                        .child(self.render_message_editor_resize_handle(cx))
                 } else {
                     this.flex_1().size_full()
                 }
@@ -5755,6 +5845,58 @@ impl ThreadView {
                     ),
             )
             .into_any()
+    }
+
+    fn render_message_editor_resize_handle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("message-editor-resize-handle")
+            .debug_selector(|| "message-editor-resize-handle".into())
+            .absolute()
+            // Positioned inside the 1px top border, but should be centered on the edge.
+            .top(-MESSAGE_EDITOR_RESIZE_HANDLE_SIZE / 2. - px(1.))
+            .left_0()
+            .w_full()
+            .h(MESSAGE_EDITOR_RESIZE_HANDLE_SIZE)
+            .cursor_row_resize()
+            .on_drag(
+                DraggedMessageEditorEdge(cx.entity_id()),
+                |dragged_edge, _, _, cx| {
+                    cx.stop_propagation();
+                    cx.new(|_| dragged_edge.clone())
+                },
+            )
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, cx| {
+                    if event.click_count == 2 {
+                        MessageEditorHeight::set(None, cx);
+                        this.set_editor_is_expanded(false, cx);
+                        cx.stop_propagation();
+                    }
+                }),
+            )
+            .occlude()
+    }
+
+    fn resize_message_editor(
+        &mut self,
+        event: &DragMoveEvent<DraggedMessageEditorEdge>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Drags are reported to every visible thread.
+        if event.drag(cx).0 != cx.entity_id() {
+            return;
+        }
+        let max_height = window.viewport_size().height * MAX_MESSAGE_EDITOR_VIEWPORT_FRACTION;
+        let height = (event.bounds.bottom() - event.event.position.y)
+            .max(MIN_MESSAGE_EDITOR_HEIGHT)
+            .min(max_height);
+        MessageEditorHeight::set(Some(height), cx);
+        if self.editor_expanded {
+            self.set_editor_is_expanded(false, cx);
+        }
     }
 
     fn render_activity_status_label(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
@@ -8766,24 +8908,25 @@ impl ThreadView {
             self.editor_expanded = false;
         }
 
-        let mode = if self.editor_expanded {
-            EditorMode::Full {
-                scale_ui_elements_with_buffer_font_size: false,
-                show_active_line_background: false,
-                sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
-            }
-        } else if v2_empty_state {
-            EditorMode::Full {
-                scale_ui_elements_with_buffer_font_size: false,
-                show_active_line_background: false,
-                sizing_behavior: SizingBehavior::Default,
-            }
-        } else {
-            EditorMode::AutoHeight {
-                min_lines: AgentSettings::get_global(cx).message_editor_min_lines,
-                max_lines: Some(AgentSettings::get_global(cx).set_message_editor_max_lines()),
-            }
-        };
+        let mode =
+            if self.editor_expanded || (has_messages && MessageEditorHeight::get(cx).is_some()) {
+                EditorMode::Full {
+                    scale_ui_elements_with_buffer_font_size: false,
+                    show_active_line_background: false,
+                    sizing_behavior: SizingBehavior::ExcludeOverscrollMargin,
+                }
+            } else if v2_empty_state {
+                EditorMode::Full {
+                    scale_ui_elements_with_buffer_font_size: false,
+                    show_active_line_background: false,
+                    sizing_behavior: SizingBehavior::Default,
+                }
+            } else {
+                EditorMode::AutoHeight {
+                    min_lines: AgentSettings::get_global(cx).message_editor_min_lines,
+                    max_lines: Some(AgentSettings::get_global(cx).set_message_editor_max_lines()),
+                }
+            };
         self.message_editor.update(cx, |editor, cx| {
             editor.set_mode(mode, cx);
         });

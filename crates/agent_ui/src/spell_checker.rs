@@ -38,7 +38,10 @@ pub fn misspelled_ranges(text: &str, checker: &dyn SpellChecker) -> Vec<Range<us
             !code_ranges
                 .iter()
                 .any(|code| code.start < range.end && range.start < code.end)
-                && !is_code_like(surrounding_token(text, range))
+                && !is_code_like(
+                    text.get(surrounding_token_range(text, range))
+                        .unwrap_or_default(),
+                )
         })
         .collect()
 }
@@ -72,7 +75,8 @@ fn code_ranges(text: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-fn surrounding_token<'a>(text: &'a str, range: &Range<usize>) -> &'a str {
+/// Returns the whitespace-delimited token that contains the given range.
+pub fn surrounding_token_range(text: &str, range: &Range<usize>) -> Range<usize> {
     let before = text.get(..range.start).unwrap_or_default();
     let after = text.get(range.end..).unwrap_or_default();
     let start = before
@@ -83,7 +87,24 @@ fn surrounding_token<'a>(text: &'a str, range: &Range<usize>) -> &'a str {
     let end = after
         .find(char::is_whitespace)
         .map_or(text.len(), |index| range.end + index);
-    text.get(start..end).unwrap_or_default()
+    start..end
+}
+
+/// Finds a word in part of the text, ignoring matches inside longer words.
+pub fn find_whole_word(text: &str, search_range: Range<usize>, word: &str) -> Option<Range<usize>> {
+    let search_start = search_range.start;
+    text.get(search_range)?
+        .match_indices(word)
+        .map(|(index, word)| search_start + index..search_start + index + word.len())
+        .find(|range| {
+            let before = text.get(..range.start).unwrap_or_default();
+            let after = text.get(range.end..).unwrap_or_default();
+            !before
+                .chars()
+                .next_back()
+                .is_some_and(char::is_alphanumeric)
+                && !after.chars().next().is_some_and(char::is_alphanumeric)
+        })
 }
 
 fn is_code_like(token: &str) -> bool {
@@ -240,6 +261,13 @@ mod tests {
             &["see", "end"],
         );
         assert_checked_words("https://exmple.com/a?b=c", &[]);
+    }
+
+    #[test]
+    fn test_find_whole_word() {
+        assert_eq!(find_whole_word("then the end", 0..12, "the"), Some(5..8));
+        assert_eq!(find_whole_word("then", 0..3, "the"), None);
+        assert_eq!(find_whole_word("the end", 4..7, "the"), None);
     }
 
     #[test]
